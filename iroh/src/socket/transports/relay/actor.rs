@@ -177,6 +177,10 @@ struct ActiveRelayActor {
     /// The number of the newest finished read of the interfaces when the last dial started: what
     /// that dial ran on.
     dial_read: u64,
+    /// The sample of the check or the suspension that asked for the next dial, if one did: that
+    /// dial counts the newer of it and the newest finished read as its own, and records that
+    /// read's interfaces in [`DialChecks`].
+    nudged: Option<Sample>,
     /// The endpoint's [`Suspensions`], watched in every state: a change is a suspension of the
     /// device the caller reported since this actor last looked.
     suspended: watch::Receiver<u64>,
@@ -211,13 +215,15 @@ struct Sample {
 }
 
 impl Sample {
-    /// A sample of `ips` newer than every read, for a check a test sends by hand.
+    /// A sample of `ips` newer than every read and every earlier fresh sample, for a check a test
+    /// sends by hand.
     #[cfg(test)]
     fn fresh(mut ips: Vec<IpAddr>) -> Self {
+        static FRESH: AtomicU64 = AtomicU64::new(u64::MAX / 2);
         ips.sort();
         ips.dedup();
         Self {
-            read: u64::MAX,
+            read: FRESH.fetch_add(1, Ordering::SeqCst) + 1,
             ips,
         }
     }
@@ -330,7 +336,9 @@ impl DialChecks {
     }
 
     /// Whether a check at `now` that found `local_ips` makes the actor dial at once, restarting
-    /// the dial in flight or ending the backoff; if so, it is recorded as the last that acted.
+    /// the dial in flight or ending the backoff; if so, it is recorded as the last that acted, until
+    /// the dial it asks for records the interfaces of the read it counts as its own, see
+    /// [`Self::dialed`].
     ///
     /// It acts unless a check acted less than [`DIAL_CHECK_WINDOW`] ago on the same interfaces
     /// and this check is not `forced`: the last dial presents credentials the relay map no
@@ -350,10 +358,10 @@ impl DialChecks {
         true
     }
 
-    /// A suspension made the actor dial at once at `now`, on the `local_ips` the newest read that
-    /// finished found: like a check that acted, so a later check on the same interfaces leaves
-    /// that dial alone and one on others restarts it.
-    fn suspended(&mut self, now: SystemTime, mut local_ips: Vec<IpAddr>) {
+    /// A check or a suspension made the actor dial at once at `now`, on the `local_ips` the newest
+    /// read that finished found: a later check on the same interfaces leaves that dial alone and
+    /// one on others restarts it.
+    fn dialed(&mut self, now: SystemTime, mut local_ips: Vec<IpAddr>) {
         local_ips.sort();
         local_ips.dedup();
         self.acted = Some((now, local_ips));
@@ -532,6 +540,7 @@ impl ActiveRelayActor {
             dial_checks: DialChecks::default(),
             dial_token: None,
             dial_read: 0,
+            nudged: None,
             suspended: suspensions.watch(),
             interfaces,
         }
@@ -647,8 +656,7 @@ impl ActiveRelayActor {
                 }
                 Ok(()) = self.suspended.changed() => {
                     debug!("The device was suspended, ending backoff.");
-                    self.dial_checks
-                        .suspended(SystemTime::now(), self.interfaces.latest().ips);
+                    self.nudged = Some(self.interfaces.latest());
                     return true;
                 }
                 msg = self.inbox.recv() => {
@@ -658,8 +666,9 @@ impl ActiveRelayActor {
                     };
                     match self.handle_msg_while_disconnected(msg) {
                         Some(Nudge::Check { sample }) => {
-                            if self.check_acts(sample) {
+                            if self.check_acts(sample.clone()) {
                                 debug!("Network changed, ending backoff.");
+                                self.nudged = Some(sample);
                                 return true;
                             }
                             debug!("Same network as a recent check that ended a wait, backing off.");
@@ -817,8 +826,7 @@ impl ActiveRelayActor {
                 }
                 Ok(()) = self.suspended.changed() => {
                     debug!("The device was suspended, restarting dial.");
-                    self.dial_checks
-                        .suspended(SystemTime::now(), self.interfaces.latest().ips);
+                    self.nudged = Some(self.interfaces.latest());
                     dialing_fut.set(self.dial_relay());
                 }
                 msg = self.inbox.recv() => {
@@ -830,8 +838,9 @@ impl ActiveRelayActor {
                     if let Some(Nudge::Check { sample }) =
                         self.handle_msg_while_disconnected(msg)
                     {
-                        if self.check_acts(sample) {
+                        if self.check_acts(sample.clone()) {
                             debug!("Network changed, restarting dial.");
+                            self.nudged = Some(sample);
                             dialing_fut.set(self.dial_relay());
                         } else {
                             debug!("Same network as a recent check that dialed, letting the dial finish.");
@@ -884,7 +893,21 @@ impl ActiveRelayActor {
     fn dial_relay(&mut self) -> impl Future<Output = Result<Client, DialError>> + use<> {
         let mut client_builder = self.relay_client_builder.clone();
         self.dial_token = self.current_token();
-        self.dial_read = self.interfaces.latest().read;
+        // One snapshot for the read the dial counts as its own and, if a check or a suspension
+        // asked for it, the interfaces it records for later checks.
+        let latest = self.interfaces.latest();
+        match self.nudged.take() {
+            Some(nudge) => {
+                let snapshot = if nudge.read > latest.read {
+                    nudge
+                } else {
+                    latest
+                };
+                self.dial_read = snapshot.read;
+                self.dial_checks.dialed(SystemTime::now(), snapshot.ips);
+            }
+            None => self.dial_read = latest.read,
+        }
         if let Some(token) = self.dial_token.clone() {
             client_builder = client_builder.auth_token(token);
         }
@@ -5141,7 +5164,7 @@ mod tests {
         let ms = Duration::from_millis(1);
 
         let mut checks = DialChecks::default();
-        checks.suspended(t, wifi.clone());
+        checks.dialed(t, wifi.clone());
         assert!(
             !checks.acts(t + 800 * ms, wifi.clone(), false),
             "the check the wake sent beside the suspension, same interfaces"
@@ -5152,7 +5175,7 @@ mod tests {
         );
 
         let mut checks = DialChecks::default();
-        checks.suspended(t, wifi.clone());
+        checks.dialed(t, wifi.clone());
         assert!(
             checks.acts(t + 800 * ms, cell.clone(), false),
             "the first check after the suspension, on other interfaces"
