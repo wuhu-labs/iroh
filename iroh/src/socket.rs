@@ -732,7 +732,7 @@ struct DirectAddrUpdateState {
 }
 
 #[derive(Default, Debug, PartialEq, Eq, Clone, Copy)]
-enum UpdateReason {
+pub(crate) enum UpdateReason {
     /// Initial state
     #[default]
     None,
@@ -785,7 +785,10 @@ impl DirectAddrUpdateState {
                 self.run(why, if_state, net_reporter);
             }
             Err(_) => {
-                let _ = self.want_update.insert(why);
+                // A pending full report stays full when a minor reason comes in behind it.
+                if !self.want_update.is_some_and(|pending| pending.is_major() && !why.is_major()) {
+                    let _ = self.want_update.insert(why);
+                }
             }
         }
     }
@@ -1335,6 +1338,18 @@ impl EndpointInner {
             .ok();
     }
 
+    /// The relay map's failure record, for tests that record or clear as an actor would.
+    #[cfg(test)]
+    pub(crate) fn upgrade_failures(&self) -> &RelayUpgradeFailures {
+        &self.upgrade_failures
+    }
+
+    /// The reason the latest net report ran for.
+    #[cfg(test)]
+    pub(crate) fn net_report_reasons(&self) -> impl Watcher<Value = UpdateReason> + use<> {
+        self.net_report.watch().map(|(_, why)| why)
+    }
+
     #[cfg(all(test, with_crypto_provider))]
     pub(crate) async fn force_network_change(&self, is_major: bool) {
         self.actor_sender
@@ -1545,8 +1560,7 @@ impl Actor {
         let mut portmap_watcher_closed = false;
 
         let mut net_report_watcher = self.sock.net_report.watch();
-        let mut upgrade_failures_watcher = self.sock.upgrade_failures.watch();
-        let mut failing: BTreeSet<RelayUrl> = upgrade_failures_watcher.get().into_keys().collect();
+        let upgrade_failures = self.sock.upgrade_failures.clone();
 
         // ensure we are doing an initial publish of our addresses
         self.sock.publish_my_addr();
@@ -1612,18 +1626,10 @@ impl Actor {
                         }
                     }
                 }
-                failures = upgrade_failures_watcher.updated() => {
-                    let Ok(failures) = failures else {
-                        continue;
-                    };
-                    let now: BTreeSet<RelayUrl> = failures.into_keys().collect();
-                    let first_failure = now.difference(&failing).next().is_some();
-                    failing = now;
-                    if first_failure {
-                        // Once per relay until it connects again: an update of a relay that
-                        // failed before runs no report, so a relay failing for good cannot spin.
-                        self.re_stun(UpdateReason::RelayUpgradeFailed);
-                    }
+                _ = upgrade_failures.first_failure() => {
+                    // Once per failure episode of a relay in the map: a relay failing for good
+                    // records again without starting an episode, so it cannot spin.
+                    self.re_stun(UpdateReason::RelayUpgradeFailed);
                 }
                 reason = self.direct_addr_done_rx.recv() => {
                     match reason {

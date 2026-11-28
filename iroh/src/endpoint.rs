@@ -1407,17 +1407,22 @@ impl Endpoint {
         self.inner.home_relay_status()
     }
 
-    /// Returns a [`Watcher`] for the relays whose latest connection failed before it was
-    /// established.
+    /// Returns a [`Watcher`] for the relay map's relays whose latest connection failed before
+    /// it was established.
     ///
     /// A relay is listed from a failed dial or relay handshake until a connection to it is
     /// established (its first pong); a probe answered by the relay does not clear it. A lost
     /// established connection is not listed. Each entry's [`RelayStatus::last_error`] is that
-    /// failure, and [`RelayStatus::is_connected`] is `false`.
+    /// failure, and [`RelayStatus::is_connected`] is `false`. A relay outside the map (a
+    /// peer's) is never listed, and one that leaves the map is dropped when its connection
+    /// actor ends.
     ///
-    /// The home relay is chosen among the relays that are not listed whenever the latest
-    /// net report reached one of those; when it reached only listed relays, the one home
-    /// longest ago (or never) is chosen, so a new report moves on to the next.
+    /// The failure that lists a relay runs a full net report, which probes every relay and
+    /// chooses home afresh: the rule that keeps the old home unless another relay is clearly
+    /// nearer does not apply to it. The home relay is chosen among the relays that are not
+    /// listed whenever the latest net report reached one of those; when it reached only listed
+    /// relays, the one home longest ago (or never) is chosen, so a new report moves on to the
+    /// next.
     ///
     /// The returned watcher only becomes disconnected once the last clone of
     /// the [`Endpoint`] is dropped.
@@ -4633,6 +4638,194 @@ mod tests {
         assert!(redials <= 5, "{redials} dials of the silent relay in 5s");
         assert_eq!(home().as_ref(), Some(&url_b), "home moved back");
         drop(checks);
+        Ok(())
+    }
+
+    /// An endpoint on the relays of `map`, and a closure reading the home relay while connected.
+    async fn bind_on(map: RelayMap) -> Result<Endpoint> {
+        Ok(Endpoint::builder(presets::Minimal)
+            .relay_mode(RelayMode::Custom(map))
+            .ca_tls_config(CaTlsConfig::insecure_skip_verify())
+            .bind()
+            .await?)
+    }
+
+    fn connected_home(ep: &Endpoint) -> Option<RelayUrl> {
+        ep.home_relay_status()
+            .get()
+            .into_iter()
+            .next()
+            .filter(super::RelayStatus::is_connected)
+            .map(|status| status.url().clone())
+    }
+
+    /// Waits for `url` to be the connected home relay, then for reports to stop for 500 ms.
+    async fn settle_on(ep: &Endpoint, url: &RelayUrl, within: Duration) -> Result {
+        time::timeout(within, async {
+            while connected_home(ep).as_ref() != Some(url) {
+                time::sleep(Duration::from_millis(10)).await;
+            }
+            loop {
+                let before = ep.metrics().net_report.reports.get();
+                time::sleep(Duration::from_millis(500)).await;
+                if ep.metrics().net_report.reports.get() == before {
+                    break;
+                }
+            }
+        })
+        .await
+        .std_context("home not settled")
+    }
+
+    fn single_map(url: &RelayUrl) -> RelayMap {
+        let map = RelayMap::empty();
+        map.insert(url.clone(), Arc::new(RelayConfig::new(url.clone(), None)));
+        map
+    }
+
+    /// A relay's failure episode that starts after its previous one ended, with the socket actor
+    /// not looking in between (the record holds the relay at both of its reads), still runs a
+    /// report: the report is requested where the failure is recorded.
+    #[tokio::test]
+    #[traced_test]
+    async fn a_failure_episode_that_follows_another_between_two_reads_of_the_record_runs_a_report()
+    -> Result {
+        let (_map, url, _server) = run_relay_server().await?;
+        let ep = bind_on(single_map(&url)).await?;
+        settle_on(&ep, &url, Duration::from_secs(5)).await?;
+        let reports = || ep.metrics().net_report.reports.get();
+        let failures = ep.inner.upgrade_failures();
+
+        let before = reports();
+        failures.record_dial_timeout(&url);
+        time::timeout(Duration::from_secs(2), async {
+            while reports() == before {
+                time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .std_context("the first episode ran no report within 2s")?;
+        settle_on(&ep, &url, Duration::from_secs(5)).await?;
+
+        // Its connection is established (the record cleared) and the next attempt fails, with
+        // nothing else running in between: the record holds the relay before and after.
+        let before = reports();
+        failures.clear_for_test(&url);
+        failures.record_dial_timeout(&url);
+        time::timeout(Duration::from_secs(2), async {
+            while reports() == before {
+                time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .std_context("the second episode ran no report within 2s")?;
+        Ok(())
+    }
+
+    /// A report requested for a relay's failure while another report runs is still a full
+    /// report when a minor network change comes in behind it before the running one ends.
+    #[tokio::test]
+    #[traced_test]
+    async fn a_failures_report_waiting_behind_a_running_one_stays_full_when_a_minor_change_follows()
+    -> Result {
+        use crate::socket::UpdateReason;
+
+        let (_map, _url, server) = run_relay_server().await?;
+        let (url, _proxy) = delaying_proxy(
+            server.https_addr().expect("configured"),
+            Duration::from_millis(300),
+        )
+        .await;
+        let ep = bind_on(single_map(&url)).await?;
+        settle_on(&ep, &url, Duration::from_secs(15)).await?;
+        let reasons = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let _collect = {
+            let reasons = reasons.clone();
+            let mut watcher = ep.inner.net_report_reasons();
+            n0_future::task::AbortOnDropHandle::new(tokio::spawn(async move {
+                while let Ok(why) = watcher.updated().await {
+                    reasons.lock().unwrap().push(why);
+                }
+            }))
+        };
+
+        ep.inner.force_network_change(true).await;
+        time::sleep(Duration::from_millis(100)).await;
+        ep.inner.upgrade_failures().record_dial_timeout(&url);
+        time::sleep(Duration::from_millis(100)).await;
+        ep.inner.force_network_change(false).await;
+        time::timeout(Duration::from_secs(15), async {
+            while reasons.lock().unwrap().len() < 2 {
+                time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .std_context("no two reports within 15s")?;
+        let reasons = reasons.lock().unwrap().clone();
+        info!(?reasons, "reports after the major change");
+        assert_eq!(
+            reasons[..2],
+            [UpdateReason::LinkChangeMajor, UpdateReason::RelayUpgradeFailed],
+            "the waiting failure's report was replaced"
+        );
+        Ok(())
+    }
+
+    /// A peer's relay outside the relay map that refuses the endpoint leaves no record and runs
+    /// no report, and home stays where it is: only the map's relays are recorded.
+    #[tokio::test]
+    #[traced_test]
+    async fn a_refusing_relay_outside_the_map_dialled_for_a_peer_is_not_recorded_and_runs_no_report()
+    -> Result {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Debug, Default)]
+        struct Refuse(AtomicUsize);
+
+        impl iroh_relay::server::AccessControl for Refuse {
+            async fn on_connect(&self, _: &iroh_relay::server::ClientRequest) -> Access {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Access::Deny { reason: None }
+            }
+        }
+
+        let (_map_a, url_a, _server_a) = run_relay_server().await?;
+        let refuse = Arc::new(Refuse::default());
+        let (_map_c, url_c, _server_c) = run_relay_server_with_access(false, refuse.clone()).await?;
+        let ep = bind_on(single_map(&url_a)).await?;
+        settle_on(&ep, &url_a, Duration::from_secs(5)).await?;
+        let before = ep.metrics().net_report.reports.get();
+
+        let peer = SecretKey::generate().public();
+        let addr = EndpointAddr::new(peer).with_relay_url(url_c.clone());
+        let _dial = {
+            let ep = ep.clone();
+            n0_future::task::AbortOnDropHandle::new(tokio::spawn(async move {
+                ep.connect(addr, TEST_ALPN).await.ok();
+            }))
+        };
+        time::timeout(Duration::from_secs(3), async {
+            while refuse.0.load(Ordering::SeqCst) == 0 {
+                time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .std_context("the peer's relay was not dialled within 3s")?;
+        time::sleep(Duration::from_millis(500)).await;
+
+        assert!(
+            ep.relay_upgrade_failures()
+                .get()
+                .iter()
+                .all(|status| status.url() != &url_c),
+            "the peer's relay was recorded"
+        );
+        assert_eq!(
+            ep.metrics().net_report.reports.get(),
+            before,
+            "the peer's relay ran a report"
+        );
+        assert_eq!(connected_home(&ep).as_ref(), Some(&url_a));
         Ok(())
     }
 }

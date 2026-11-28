@@ -53,7 +53,7 @@ use n0_future::{
 };
 use n0_watcher::Watchable;
 use netwatch::interfaces;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Notify, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 use tracing::{Instrument, Level, debug, error, event, info, info_span, instrument, trace, warn};
 use url::Url;
@@ -468,7 +468,7 @@ impl ActiveRelayActor {
                 RelayConnectionError::Dial { .. } | RelayConnectionError::Handshake { .. }
             );
             let failure = Arc::new(RelayConnectionFailure::new(err));
-            if failed_upgrade {
+            if failed_upgrade && self.relay_map.contains(&self.url) {
                 self.upgrade_failures.record(&self.url, failure.clone());
             }
             let last_failure = Some(failure);
@@ -492,6 +492,10 @@ impl ActiveRelayActor {
                 // from the relay server, we reset the backoff and attempt to reconnect immediately.
                 backoff = Self::build_backoff();
             }
+        }
+        if !self.relay_map.contains(&self.url) {
+            // A relay that left the map keeps no record past its actor.
+            self.upgrade_failures.clear(&self.url);
         }
         debug!("exiting");
     }
@@ -1423,18 +1427,26 @@ impl HomeRelayWatch {
     }
 }
 
-/// The relays whose latest connection failed before it was established (a failed dial or
-/// relay handshake), each with that failure and when it happened.
+/// The relay map's relays whose latest connection failed before it was established (a
+/// failed dial or relay handshake), each with that failure and when it happened.
 ///
-/// Each [`ActiveRelayActor`] records its relay's failure and clears it once a connection is
-/// established (its first pong). A lost established connection, or a failed connection check,
-/// is not recorded. net_report reads this to pass over a failing relay while another relay is
+/// Each [`ActiveRelayActor`] of a relay in the relay map records its relay's failure and
+/// clears it once a connection is established (its first pong); a relay outside the map (a
+/// peer's) is never recorded, and an actor whose relay has left the map clears its record
+/// when it ends. A lost established connection, or a failed connection check, is not
+/// recorded. net_report reads this to pass over a failing relay while another relay is
 /// eligible, so a relay that answers probes but refuses connections does not stay home.
+///
+/// The record that starts a failure episode (its relay was not recorded) also wakes
+/// [`Self::first_failure`], which the socket actor answers with a full report: the request is
+/// made where the failure is recorded, so an episode that starts and ends between two reads
+/// of the map is not missed.
 #[derive(Debug, Clone)]
 pub(crate) struct RelayUpgradeFailures {
     inner: Watchable<BTreeMap<RelayUrl, UpgradeFailure>>,
     /// Serializes the read-modify-write of `inner` between actors.
     lock: Arc<std::sync::Mutex<()>>,
+    first_failure: Arc<Notify>,
 }
 
 /// One relay's latest failed connection, see [`RelayUpgradeFailures`].
@@ -1457,6 +1469,7 @@ impl Default for RelayUpgradeFailures {
         Self {
             inner: Watchable::new(BTreeMap::new()),
             lock: Default::default(),
+            first_failure: Default::default(),
         }
     }
 }
@@ -1465,7 +1478,7 @@ impl RelayUpgradeFailures {
     pub(crate) fn record(&self, url: &RelayUrl, failure: Arc<RelayConnectionFailure>) {
         let _guard = self.lock.lock().expect("poisoned");
         let mut failures = self.inner.get();
-        failures.insert(
+        let previous = failures.insert(
             url.clone(),
             UpgradeFailure {
                 failure,
@@ -1473,6 +1486,16 @@ impl RelayUpgradeFailures {
             },
         );
         let _ = self.inner.set(failures);
+        if previous.is_none() {
+            // Stores a permit if the socket actor is busy, so the request is not lost.
+            self.first_failure.notify_one();
+        }
+    }
+
+    /// Completes once a relay's failure episode has started since the last time it completed
+    /// (once for any number of episodes in between).
+    pub(crate) async fn first_failure(&self) {
+        self.first_failure.notified().await
     }
 
     fn clear(&self, url: &RelayUrl) {
@@ -2607,6 +2630,13 @@ mod tests {
         _recv_datagrams: mpsc::Receiver<RelayRecvDatagram>,
     }
 
+    /// A relay map of `url` alone, without a token.
+    fn map_of(url: &RelayUrl) -> RelayMap {
+        let map = RelayMap::empty();
+        map.insert(url.clone(), Arc::new(RelayConfig::new(url.clone(), None)));
+        map
+    }
+
     /// An [`ActiveRelayActor`] for `url` that reads its auth token from `relay_map`.
     fn test_actor(url: RelayUrl, relay_map: RelayMap) -> (ActiveRelayActor, ActorChannels) {
         let (prio_inbox_tx, prio_inbox_rx) = mpsc::channel(8);
@@ -2845,7 +2875,7 @@ mod tests {
             .map(|port| std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port)))
             .unwrap();
         let (url, flows, _proxy) = pong_dropping_proxy(target, 0).await;
-        let (actor, channels) = test_actor(url.clone(), RelayMap::empty());
+        let (actor, channels) = test_actor(url.clone(), map_of(&url));
         let failures = actor.upgrade_failures.clone();
         let home = actor.my_relay.clone();
         home.set(url.clone(), RelayConnectionState::Connecting);
@@ -2992,7 +3022,7 @@ mod tests {
 
         // Through a proxy that refuses the first flow and drops every pong after it.
         let (proxied, _flows, _proxy) = pong_dropping_proxy(target, 1).await;
-        let (mut actor, channels) = test_actor(proxied.clone(), RelayMap::empty());
+        let (mut actor, channels) = test_actor(proxied.clone(), map_of(&proxied));
         actor.upgrade_failures = failures.clone();
         let home = actor.my_relay.clone();
         home.set(proxied.clone(), RelayConnectionState::Connecting);
@@ -3023,7 +3053,7 @@ mod tests {
 
         // Straight to the relay, with a failure recorded earlier: the first pong clears it.
         failures.record_dial_timeout(&relay_url);
-        let (mut actor, _channels) = test_actor(relay_url.clone(), RelayMap::empty());
+        let (mut actor, _channels) = test_actor(relay_url.clone(), map_of(&relay_url));
         actor.upgrade_failures = failures.clone();
         actor
             .my_relay
@@ -3039,6 +3069,79 @@ mod tests {
         )
         .await?;
         assert!(recorded(), "another relay's record was cleared");
+        Ok(())
+    }
+
+    /// Only the relay map's relays are recorded: a refusing relay outside it (a peer's) leaves
+    /// no record, and one that left the map leaves its record when its actor ends.
+    #[tokio::test]
+    #[traced_test]
+    async fn a_relay_outside_the_map_is_not_recorded_and_one_that_left_it_is_cleared_when_its_actor_ends()
+    -> Result {
+        use std::sync::atomic::Ordering;
+
+        use super::RelayConnectionState;
+
+        let (relay_url, _server) = run_plain_relay_server().await?;
+        let target = relay_url
+            .port()
+            .map(|port| std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port)))
+            .unwrap();
+        let (url, flows, _proxy) = pong_dropping_proxy(target, usize::MAX).await;
+        let wait = |what: &'static str, done: Box<dyn Fn() -> bool>| async move {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !done() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .std_context(what)
+        };
+
+        // Outside the map: refused, and not recorded.
+        let (actor, _channels) = test_actor(url.clone(), RelayMap::empty());
+        let failures = actor.upgrade_failures.clone();
+        let home = actor.my_relay.clone();
+        home.set(url.clone(), RelayConnectionState::Connecting);
+        let outside = AbortOnDropHandle::new(tokio::spawn(actor.run()));
+        let failed = {
+            let home = home.clone();
+            move || {
+                home.get().is_some_and(|status| {
+                    !status.is_connected() && status.last_error().is_some()
+                })
+            }
+        };
+        wait("the outside relay's dial did not fail", Box::new(failed)).await?;
+        assert!(flows.load(Ordering::SeqCst) >= 1);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            failures.get().is_empty(),
+            "a relay outside the map was recorded"
+        );
+        drop(outside);
+
+        // In the map, recorded; out of it, cleared when its actor ends.
+        let map = map_of(&url);
+        let (actor, _channels) = test_actor(url.clone(), map.clone());
+        let failures = actor.upgrade_failures.clone();
+        let stop = actor.stop_token.clone();
+        let task = tokio::spawn(actor.run());
+        let recorded = {
+            let (failures, url) = (failures.clone(), url.clone());
+            move || failures.get().contains_key(&url)
+        };
+        wait("the map relay's refusal was not recorded", Box::new(recorded)).await?;
+        map.remove(&url);
+        stop.cancel();
+        tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .std_context("the actor did not end")?
+            .std_context("the actor panicked")?;
+        assert!(
+            failures.get().is_empty(),
+            "a relay that left the map kept its record past its actor"
+        );
         Ok(())
     }
 
