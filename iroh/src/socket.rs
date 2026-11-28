@@ -390,6 +390,9 @@ pub(crate) struct Socket {
     pub(crate) hooks: EndpointHooksList,
     /// Tracing span for this endpoint.
     pub(crate) span: Span,
+    /// The dials of [`Self::resolve_remote`], live as long as the socket.
+    #[cfg(test)]
+    test_dials: std::sync::Mutex<Vec<Arc<DialAttempt>>>,
 }
 
 impl Socket {
@@ -1049,6 +1052,8 @@ impl EndpointInner {
             proxy_url: proxy_url.clone(),
             hooks,
             span: span.clone(),
+            #[cfg(test)]
+            test_dials: Default::default(),
         });
 
         let mut endpoint_config =
@@ -1404,7 +1409,9 @@ impl EndpointInner {
         addr: EndpointAddr,
     ) -> Result<Result<EndpointIdMappedAddr, AddressLookupFailed>, RemoteStateActorStoppedError>
     {
-        self.resolve_dial(addr, std::sync::Weak::new()).await
+        let dial = DialAttempt::new(addr.id, &addr.addrs);
+        self.test_dials.lock().expect("poisoned").push(dial.clone());
+        self.resolve_dial(addr, Arc::downgrade(&dial)).await
     }
 
     /// [`Self::resolve_remote`] for `dial`: the remote's packets also go to the addresses it

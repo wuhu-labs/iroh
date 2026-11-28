@@ -372,15 +372,24 @@ impl RemoteStateActor {
             RemoteStateMessage::AddConnection(handle, dial, tx) => {
                 self.handle_msg_add_connection(handle, dial, tx);
             }
-            RemoteStateMessage::ResolveRemote(addrs, dial, tx) => {
-                self.state.handle_msg_resolve_remote(addrs, dial, tx);
+            RemoteStateMessage::ResolveRemote(dial, tx) => {
+                self.state.handle_msg_resolve_remote(dial, tx);
             }
             #[cfg(test)]
             RemoteStateMessage::DialHints(tx) => {
                 tx.send(self.state.dial_hints()).ok();
             }
             RemoteStateMessage::RemoteInfo(tx) => {
-                let addrs = self.state.paths.to_remote_addrs();
+                let mut addrs = self.state.paths.to_remote_addrs();
+                for addr in self.state.dial_hints() {
+                    let addr = TransportAddr::from(addr);
+                    if !addrs.iter().any(|info| info.addr == addr) {
+                        addrs.push(TransportAddrInfo {
+                            addr,
+                            usage: TransportAddrUsage::Inactive,
+                        });
+                    }
+                }
                 let info = RemoteInfo {
                     endpoint_id: self.state.endpoint_id,
                     addrs,
@@ -446,13 +455,17 @@ impl RemoteStateActor {
                 && conn.side().is_client()
             {
                 // We may have raced this with a relay address.  Try and add any
-                // relay addresses we have back.
-                let relays = self
-                    .state
-                    .paths
-                    .addrs()
+                // relay addresses we have back: the live dials' and those learned otherwise.
+                let mut relays = self.state.dial_hints();
+                for addr in self.state.paths.addrs() {
+                    if !relays.contains(addr) {
+                        relays.push(addr.clone());
+                    }
+                }
+                let relays = relays
+                    .into_iter()
                     .filter(|addr| addr.is_relay())
-                    .map(|addr| transports::FourTuple::from_remote(addr.clone()))
+                    .map(transports::FourTuple::from_remote)
                     .collect::<Vec<_>>();
                 for open_addr in relays {
                     self.state
@@ -807,6 +820,8 @@ impl RemoteStateActor {
 /// the actor's state of that connection holds it until the connection closes. A dial that fails
 /// or is dropped drops it, and its addresses get no more packets.
 ///
+/// They are not paths: nothing else keeps them, with a selected path or before one.
+///
 /// [`Connecting`]: crate::endpoint::Connecting
 #[derive(Debug)]
 pub(crate) struct DialAttempt {
@@ -862,15 +877,22 @@ impl State {
             targets
         } else {
             trace!(
+                ?hints,
                 paths = ?self.paths.addrs().collect::<Vec<_>>(),
-                "sending datagram to all known paths",
+                "sending datagram to the live dials' addresses and all paths learned otherwise",
             );
-            if self.paths.is_empty() {
+            let mut known = hints;
+            for addr in self.paths.addrs() {
+                if !known.contains(addr) {
+                    known.push(addr.clone());
+                }
+            }
+            if known.is_empty() {
                 warn!("Cannot send datagrams: No paths to remote endpoint known");
             }
 
             let mut targets = SmallVec::new();
-            for addr in self.paths.addrs() {
+            for addr in &known {
                 // We never want to send to our local addresses.
                 if is_own(addr) {
                     trace!(?addr, "not sending datagram to our own address");
@@ -925,9 +947,11 @@ impl State {
     }
 
     /// Handles [`RemoteStateMessage::ResolveRemote`].
+    ///
+    /// The addresses the dial names are its own, not paths: they are the remote's only while
+    /// the dial lives (see [`DialAttempt`]).
     fn handle_msg_resolve_remote(
         &mut self,
-        addrs: BTreeSet<TransportAddr>,
         dial: Weak<DialAttempt>,
         tx: oneshot::Sender<Result<(), AddressLookupFailed>>,
     ) {
@@ -935,9 +959,11 @@ impl State {
         if dial.strong_count() > 0 {
             self.dials.push(dial);
         }
-        let addrs: Vec<_> = to_transports_addr(self.endpoint_id, addrs).collect();
-        self.paths.insert_multiple(addrs.into_iter(), Source::App);
-        self.paths.resolve_remote(tx);
+        if self.dial_hints().is_empty() {
+            self.paths.resolve_remote(tx);
+        } else {
+            self.paths.resolve_dialed(tx);
+        }
         // Start Address Lookup if we have no selected path.
         self.trigger_address_lookup();
     }
@@ -1275,14 +1301,13 @@ pub(crate) enum RemoteStateMessage {
     /// This adds the provided transport addresses to the list of potential paths for this
     /// remote and starts Address Lookup if needed.
     ///
-    /// Sends back `Ok` immediately if the provided address list is non-empy or we have are
-    /// other known paths.  Otherwise sends back `Ok` once Address Lookup produces a result,
+    /// Sends back `Ok` immediately if a live dial, this one included, names addresses or we
+    /// have other known paths.  Otherwise sends back `Ok` once Address Lookup produces a result,
     /// or the Address Lookup error if Address Lookup fails or produces no results,
     ///
-    /// The dial naming the addresses, if this is one, becomes one of the live dials.
+    /// The dial, if it lives, becomes one of the live dials.
     #[debug("ResolveRemote(..)")]
     ResolveRemote(
-        BTreeSet<TransportAddr>,
         Weak<DialAttempt>,
         oneshot::Sender<Result<(), AddressLookupFailed>>,
     ),

@@ -69,6 +69,10 @@ pub(crate) struct RemoteMap {
 
     /// The state kept for spawning new actors and cleaning them up.
     tasks: Tasks,
+
+    /// The dials of [`Self::resolve_remote`], live as long as the map.
+    #[cfg(test)]
+    test_dials: Vec<std::sync::Arc<DialAttempt>>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -222,6 +226,8 @@ impl RemoteMap {
                 path_selector,
                 span,
             },
+            #[cfg(test)]
+            test_dials: Vec::new(),
         }
     }
 
@@ -314,18 +320,21 @@ impl RemoteMap {
         addr: EndpointAddr,
         tx: oneshot::Sender<Result<(), AddressLookupFailed>>,
     ) {
-        self.resolve_dial(addr, std::sync::Weak::new(), tx).await
+        let dial = DialAttempt::new(addr.id, &addr.addrs);
+        self.resolve_dial(addr, std::sync::Arc::downgrade(&dial), tx)
+            .await;
+        self.test_dials.push(dial);
     }
 
-    /// Resolves `addr` for `dial`, which stays one of the remote's live dials while it lives.
+    /// Resolves `addr` for `dial`, which stays one of the remote's live dials while it lives:
+    /// the addresses of `addr` are the dial's, not the remote's paths.
     pub(super) async fn resolve_dial(
         &mut self,
         addr: EndpointAddr,
         dial: std::sync::Weak<DialAttempt>,
         tx: oneshot::Sender<Result<(), AddressLookupFailed>>,
     ) {
-        let EndpointAddr { id, addrs } = addr;
-        self.send_to_actor(id, RemoteStateMessage::ResolveRemote(addrs, dial, tx))
+        self.send_to_actor(addr.id, RemoteStateMessage::ResolveRemote(dial, tx))
             .await
     }
 
@@ -434,8 +443,6 @@ impl Tasks {
 #[allow(private_interfaces)]
 #[non_exhaustive]
 pub(crate) enum Source {
-    /// Application layer added the address directly.
-    App,
     /// The address was discovered by an Address Lookup system
     #[strum(serialize = "{name}")]
     AddressLookup {
@@ -596,7 +603,7 @@ mod tests {
         remote_map
             .send_to_actor(
                 endpoint_id,
-                RemoteStateMessage::ResolveRemote(BTreeSet::new(), std::sync::Weak::new(), ack_tx),
+                RemoteStateMessage::ResolveRemote(std::sync::Weak::new(), ack_tx),
             )
             .await;
         tokio::time::timeout(Duration::from_secs(1), ack_rx)

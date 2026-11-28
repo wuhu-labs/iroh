@@ -166,6 +166,15 @@ impl RemotePathState {
         }
     }
 
+    /// Sends back `Ok` on `tx` and on every queued request: a live dial names addresses, which
+    /// the remote's packets go to.
+    pub(super) fn resolve_dialed(&mut self, tx: oneshot::Sender<Result<(), AddressLookupFailed>>) {
+        tx.send(Ok(())).ok();
+        for tx in self.pending_resolve_requests.drain(..) {
+            tx.send(Ok(())).ok();
+        }
+    }
+
     /// Returns `true` if there are any queued resolve requests from [`Self::resolve_remote`].
     pub(super) fn resolve_requests_is_empty(&self) -> bool {
         self.pending_resolve_requests.is_empty()
@@ -181,11 +190,6 @@ impl RemotePathState {
     /// Returns an iterator over the addresses of all paths.
     pub(super) fn addrs(&self) -> impl Iterator<Item = &transports::Addr> {
         self.paths.keys()
-    }
-
-    /// Returns whether this stores any addresses.
-    pub(super) fn is_empty(&self) -> bool {
-        self.paths.is_empty()
     }
 
     /// Replies to all pending resolve requests.
@@ -561,11 +565,11 @@ mod tests {
         let addr = ip_addr(1000);
         let source = Source::Connection;
 
-        assert!(state.is_empty());
+        assert!(state.paths.is_empty());
 
         state.insert_open_path(addr.clone(), source.clone());
 
-        assert!(!state.is_empty());
+        assert!(!state.paths.is_empty());
         assert!(state.paths.contains_key(&addr));
         let path = &state.paths[&addr];
         assert!(matches!(path.status, PathStatus::Open));
@@ -655,7 +659,7 @@ mod tests {
 
         // Second concurrent resolve arrives with empty addrs (no app-provided
         // addresses) while address lookup is still running.
-        state.insert_multiple(std::iter::empty(), Source::App);
+        state.insert_multiple(std::iter::empty(), Source::Connection);
 
         assert!(
             rx.try_recv().is_err(),
@@ -663,7 +667,7 @@ mod tests {
         );
 
         // When real addresses arrive, the tx resolves Ok.
-        state.insert_multiple([ip_addr(4242)].into_iter(), Source::App);
+        state.insert_multiple([ip_addr(4242)].into_iter(), Source::Connection);
         let resolved = rx.try_recv().expect("tx should have been woken");
         assert!(resolved.is_ok(), "expected Ok once a path was added");
     }

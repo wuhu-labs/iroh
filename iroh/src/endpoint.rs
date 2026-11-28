@@ -4750,6 +4750,80 @@ mod tests {
         Ok(())
     }
 
+    /// A UDP socket on localhost that counts the packets it receives and answers none.
+    async fn counting_udp() -> Result<(
+        SocketAddr,
+        Arc<std::sync::atomic::AtomicUsize>,
+        n0_future::task::AbortOnDropHandle<()>,
+    )> {
+        let socket = tokio::net::UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
+        let addr = socket.local_addr()?;
+        let packets = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let task = {
+            let packets = packets.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 2048];
+                while socket.recv_from(&mut buf).await.is_ok() {
+                    packets.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+            })
+        };
+        Ok((addr, packets, n0_future::task::AbortOnDropHandle::new(task)))
+    }
+
+    /// Before a remote has a selected path, its packets go to the live dials' addresses and the
+    /// paths learned otherwise: a dial dropped before it reached the remote leaves nothing behind
+    /// that a redial naming another address still sends to.
+    #[tokio::test]
+    #[traced_test]
+    async fn a_redial_before_any_path_sends_nothing_to_a_dropped_dials_address() -> Result {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let client = Endpoint::builder(presets::Minimal)
+            .relay_mode(RelayMode::Disabled)
+            .bind()
+            .await?;
+        let remote = SecretKey::from_bytes(&[42u8; 32]).public();
+        let (first_addr, first_packets, _first) = counting_udp().await?;
+        let (second_addr, second_packets, _second) = counting_udp().await?;
+        let dial = |addr: SocketAddr| {
+            client.connect_with_opts(
+                EndpointAddr::from_parts(remote, [TransportAddr::Ip(addr)]),
+                TEST_ALPN,
+                Default::default(),
+            )
+        };
+        let reach = |packets: &Arc<AtomicUsize>, n: usize| {
+            let packets = packets.clone();
+            time::timeout(Duration::from_secs(5), async move {
+                while packets.load(Ordering::SeqCst) < n {
+                    time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+        };
+
+        let first = dial(first_addr).await?;
+        reach(&first_packets, 1)
+            .await
+            .std_context("the first dial sent nothing")?;
+        drop(first);
+        time::sleep(Duration::from_millis(300)).await;
+        let before = first_packets.load(Ordering::SeqCst);
+
+        let second = dial(second_addr).await?;
+        // Its first Initial and a retransmission.
+        reach(&second_packets, 2)
+            .await
+            .std_context("the redial sent no retransmission within 5s")?;
+        let stale = first_packets.load(Ordering::SeqCst) - before;
+        assert_eq!(
+            stale, 0,
+            "the dropped dial's address got {stale} of the redial's packets"
+        );
+        drop(second);
+        Ok(())
+    }
+
     /// A connection keeps the addresses of the dial that opened it while it is open: closing it
     /// drops them, while another open connection to the same remote keeps its own.
     #[tokio::test]
