@@ -1141,7 +1141,12 @@ impl Endpoint {
             "connecting",
         );
 
-        let mapped_addr = self.inner.resolve_remote(endpoint_addr).await??;
+        // Its addresses get the remote's packets while this dial lives (see `DialAttempt`).
+        let dial = crate::socket::remote_map::DialAttempt::new(endpoint_id, &endpoint_addr.addrs);
+        let mapped_addr = self
+            .inner
+            .resolve_dial(endpoint_addr, Arc::downgrade(&dial))
+            .await??;
 
         let transport_config = options
             .transport_config
@@ -1165,7 +1170,7 @@ impl Endpoint {
                 .noq_endpoint()
                 .connect_with(client_config, dest_addr, server_name)?;
 
-        Ok(Connecting::new(connect, self.clone(), endpoint_id))
+        Ok(Connecting::new(connect, self.clone(), endpoint_id, dial))
     }
 
     /// Accepts an incoming connection on the endpoint.
@@ -4638,6 +4643,142 @@ mod tests {
         assert!(redials <= 5, "{redials} dials of the silent relay in 5s");
         assert_eq!(home().as_ref(), Some(&url_b), "home moved back");
         drop(checks);
+        Ok(())
+    }
+
+    /// A server and a client endpoint without relays, the server accepting and holding every
+    /// connection, the client holding one open connection to it (so the client has a selected
+    /// path to the server), and the server's address.
+    async fn dialling_pair() -> Result<(
+        Endpoint,
+        Endpoint,
+        EndpointAddr,
+        Connection,
+        n0_future::task::AbortOnDropHandle<()>,
+    )> {
+        let server = Endpoint::builder(presets::Minimal)
+            .alpns(vec![TEST_ALPN.to_vec()])
+            .relay_mode(RelayMode::Disabled)
+            .bind()
+            .await?;
+        let client = Endpoint::builder(presets::Minimal)
+            .relay_mode(RelayMode::Disabled)
+            .bind()
+            .await?;
+        let accepting = {
+            let server = server.clone();
+            n0_future::task::AbortOnDropHandle::new(tokio::spawn(async move {
+                let mut conns = Vec::new();
+                while let Some(incoming) = server.accept().await {
+                    if let Ok(conn) = incoming.await {
+                        conns.push(conn);
+                    }
+                }
+            }))
+        };
+        let addr = server.addr();
+        let open = client.connect(addr.clone(), TEST_ALPN).await?;
+        Ok((server, client, addr, open, accepting))
+    }
+
+    /// An address in TEST-NET-1, which no packet reaches.
+    fn unreachable(n: u8) -> SocketAddr {
+        SocketAddr::from(([192, 0, 2, n], 9))
+    }
+
+    fn ip_hint(addr: SocketAddr) -> crate::socket::transports::Addr {
+        crate::socket::transports::Addr::Ip(addr)
+    }
+
+    /// A dial in flight that names only a direct address keeps it however many addresses other
+    /// dials in flight name: each live dial keeps all of its own, with no shared cap.
+    #[tokio::test]
+    #[traced_test]
+    async fn a_direct_only_dial_in_flight_keeps_its_address_while_other_dials_name_twenty_more()
+    -> Result {
+        let (server, client, _addr, _open, _accepting) = dialling_pair().await?;
+        let dial = |addrs: Vec<SocketAddr>| {
+            let target = EndpointAddr::from_parts(server.id(), addrs.into_iter().map(TransportAddr::Ip));
+            client.connect_with_opts(target, TEST_ALPN, Default::default())
+        };
+        let direct_only = dial(vec![unreachable(100)]).await?;
+        let mut others = Vec::new();
+        for n in 0..4u8 {
+            others.push(dial((0..5).map(|i| unreachable(n * 5 + i + 1)).collect()).await?);
+        }
+        let hints = client.inner.dial_hints(server.id()).await;
+        assert!(
+            hints.contains(&ip_hint(unreachable(100))),
+            "the direct-only dial lost its address: {hints:?}"
+        );
+        for n in 1..=20 {
+            assert!(hints.contains(&ip_hint(unreachable(n))));
+        }
+        drop((direct_only, others));
+        Ok(())
+    }
+
+    /// An attempt that ends takes its addresses with it: a dropped dial's relay gets no more of
+    /// the remote's packets.
+    #[tokio::test]
+    #[traced_test]
+    async fn an_ended_dials_relay_gets_no_more_packets() -> Result {
+        let (server, client, _addr, _open, _accepting) = dialling_pair().await?;
+        let relay: RelayUrl = "http://127.0.0.1:1".parse().unwrap();
+        let hint = crate::socket::transports::Addr::Relay(relay.clone(), server.id());
+        let attempt = client
+            .connect_with_opts(
+                EndpointAddr::new(server.id()).with_relay_url(relay),
+                TEST_ALPN,
+                Default::default(),
+            )
+            .await?;
+        assert!(client.inner.dial_hints(server.id()).await.contains(&hint));
+        drop(attempt);
+        let hints = client.inner.dial_hints(server.id()).await;
+        assert!(
+            !hints.contains(&hint),
+            "the ended dial's relay still gets packets: {hints:?}"
+        );
+        Ok(())
+    }
+
+    /// A connection keeps the addresses of the dial that opened it while it is open: closing it
+    /// drops them, while another open connection to the same remote keeps its own.
+    #[tokio::test]
+    #[traced_test]
+    async fn a_closed_connections_addresses_go_while_another_open_connection_keeps_its_own()
+    -> Result {
+        let (server, client, addr, _open, _accepting) = dialling_pair().await?;
+        let with = |extra: SocketAddr| {
+            let mut target = addr.clone();
+            target.addrs.insert(TransportAddr::Ip(extra));
+            target
+        };
+        let first = client.connect(with(unreachable(1)), TEST_ALPN).await?;
+        let second = client.connect(with(unreachable(2)), TEST_ALPN).await?;
+        let hints = client.inner.dial_hints(server.id()).await;
+        assert!(hints.contains(&ip_hint(unreachable(1))) && hints.contains(&ip_hint(unreachable(2))));
+
+        first.close(0u32.into(), b"done");
+        time::timeout(Duration::from_secs(2), async {
+            while client
+                .inner
+                .dial_hints(server.id())
+                .await
+                .contains(&ip_hint(unreachable(1)))
+            {
+                time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .std_context("the closed connection's address still gets packets after 2s")?;
+        let hints = client.inner.dial_hints(server.id()).await;
+        assert!(
+            hints.contains(&ip_hint(unreachable(2))),
+            "the open connection lost its address: {hints:?}"
+        );
+        drop(second);
         Ok(())
     }
 

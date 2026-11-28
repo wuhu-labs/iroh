@@ -16,6 +16,7 @@
 //!   handshake has completed.
 //!
 //! [module docs]: crate
+use crate::socket::remote_map::DialAttempt;
 use std::{
     any::Any,
     future::{Future, IntoFuture},
@@ -236,7 +237,7 @@ impl IntoFuture for Incoming {
     fn into_future(self) -> Self::IntoFuture {
         IncomingFuture(Box::pin(async move {
             let noq_conn = self.inner.into_future().await?;
-            let conn = conn_from_noq_conn(noq_conn, &self.ep)?.await?;
+            let conn = conn_from_noq_conn(noq_conn, &self.ep, None)?.await?;
             Ok(conn)
         }))
     }
@@ -317,6 +318,7 @@ pub enum AuthenticationError {
 fn conn_from_noq_conn(
     conn: noq::Connection,
     ep: &Endpoint,
+    dial: Option<Arc<DialAttempt>>,
 ) -> Result<
     impl Future<Output = Result<Connection, ConnectingError>> + Send + 'static,
     ConnectingError,
@@ -344,7 +346,9 @@ fn conn_from_noq_conn(
     );
 
     // Register this connection with the socket.
-    let fut = ep.inner.register_connection(info.endpoint_id, conn.clone());
+    let fut = ep
+        .inner
+        .register_connection(info.endpoint_id, conn.clone(), dial);
 
     // Check hooks
     let inner = ep.inner.clone();
@@ -427,6 +431,8 @@ pub struct Connecting {
     ep: Endpoint,
     /// `Some(remote_id)` if this is an outgoing connection, `None` if this is an incoming conn
     remote_endpoint_id: EndpointId,
+    /// The dial's addresses, live while this attempt is and then while its connection is open.
+    dial: Option<Arc<DialAttempt>>,
 }
 
 type RegisterWithSocketFut = BoxFuture<Result<Connection, ConnectingError>>;
@@ -486,12 +492,14 @@ impl Connecting {
         inner: noq::Connecting,
         ep: Endpoint,
         remote_endpoint_id: EndpointId,
+        dial: Arc<DialAttempt>,
     ) -> Self {
         Self {
             inner,
             ep,
             remote_endpoint_id,
             register_with_socket: None,
+            dial: Some(dial),
         }
     }
 
@@ -536,9 +544,10 @@ impl Connecting {
             Ok((noq_conn, zrtt_accepted)) => {
                 let accepted: BoxFuture<_> = Box::pin({
                     let noq_conn = noq_conn.clone();
+                    let dial = self.dial;
                     async move {
                         let accepted = zrtt_accepted.await;
-                        let conn = conn_from_noq_conn(noq_conn, &self.ep)?.await?;
+                        let conn = conn_from_noq_conn(noq_conn, &self.ep, dial)?.await?;
                         Ok(match accepted {
                             true => ZeroRttStatus::Accepted(conn),
                             false => ZeroRttStatus::Rejected(conn),
@@ -580,7 +589,8 @@ impl Future for Connecting {
                 return fut.poll_unpin(cx).map_err(Into::into);
             } else {
                 let noq_conn = std::task::ready!(self.inner.poll_unpin(cx)?);
-                let fut = conn_from_noq_conn(noq_conn, &self.ep)?;
+                let dial = self.dial.take();
+                let fut = conn_from_noq_conn(noq_conn, &self.ep, dial)?;
                 self.register_with_socket = Some(Box::pin(fut.err_into()));
             }
         }
@@ -633,7 +643,7 @@ impl Accepting {
             let noq_conn = noq_conn.clone();
             async move {
                 let _ = zrtt_accepted.await;
-                let conn = conn_from_noq_conn(noq_conn, &self.ep)?.await?;
+                let conn = conn_from_noq_conn(noq_conn, &self.ep, None)?.await?;
                 Ok(conn)
             }
         });
@@ -677,7 +687,7 @@ impl Future for Accepting {
                 return fut.poll_unpin(cx).map_err(Into::into);
             } else {
                 let noq_conn = std::task::ready!(self.inner.poll_unpin(cx)?);
-                match conn_from_noq_conn(noq_conn, &self.ep) {
+                match conn_from_noq_conn(noq_conn, &self.ep, None) {
                     Err(err) => return Poll::Ready(Err(err)),
                     Ok(fut) => self.register_with_socket = Some(Box::pin(fut.err_into())),
                 };

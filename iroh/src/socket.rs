@@ -77,7 +77,7 @@ use crate::{
     runtime::Runtime,
     socket::{
         concurrent_read_map::ReadOnlyMap,
-        remote_map::{MappedAddrs, PathSelector, PathStateReceiver, RemoteInfo},
+        remote_map::{DialAttempt, MappedAddrs, PathSelector, PathStateReceiver, RemoteInfo},
         transports::{
             HomeRelayWatch, HomeRelayWatcher, RelayConnectionState, RelayUpgradeFailures,
         },
@@ -1338,6 +1338,17 @@ impl EndpointInner {
             .ok();
     }
 
+    /// The addresses of `remote`'s live dials, which its packets go to beside the selected path.
+    #[cfg(test)]
+    pub(crate) async fn dial_hints(&self, remote: EndpointId) -> Vec<transports::Addr> {
+        let (tx, rx) = oneshot::channel();
+        self.actor_sender
+            .send(ActorMessage::DialHints(remote, tx))
+            .await
+            .ok();
+        rx.await.unwrap_or_default()
+    }
+
     /// The relay map's failure record, for tests that record or clear as an actor would.
     #[cfg(test)]
     pub(crate) fn upgrade_failures(&self) -> &RelayUpgradeFailures {
@@ -1374,15 +1385,27 @@ impl EndpointInner {
     ///
     /// Returns `Err(RemoteStateActorStoppedError)` if the `RemoteStateActor` for the remote has stopped,
     /// which may never happen and thus is a bug if it does.
+    #[cfg(test)]
     pub(crate) async fn resolve_remote(
         &self,
         addr: EndpointAddr,
     ) -> Result<Result<EndpointIdMappedAddr, AddressLookupFailed>, RemoteStateActorStoppedError>
     {
+        self.resolve_dial(addr, std::sync::Weak::new()).await
+    }
+
+    /// [`Self::resolve_remote`] for `dial`: the remote's packets also go to the addresses it
+    /// names while it lives (see [`DialAttempt`]).
+    pub(crate) async fn resolve_dial(
+        &self,
+        addr: EndpointAddr,
+        dial: std::sync::Weak<DialAttempt>,
+    ) -> Result<Result<EndpointIdMappedAddr, AddressLookupFailed>, RemoteStateActorStoppedError>
+    {
         let (tx, rx) = oneshot::channel();
         let remote_id = addr.id;
         self.actor_sender
-            .send(ActorMessage::ResolveRemote(addr, tx))
+            .send(ActorMessage::ResolveRemote(addr, dial, tx))
             .await
             .ok();
         let reply = rx.await.map_err(|_| RemoteStateActorStoppedError::new())?;
@@ -1417,13 +1440,14 @@ impl EndpointInner {
         &self,
         remote: EndpointId,
         conn: noq::Connection,
+        dial: Option<Arc<DialAttempt>>,
     ) -> impl Future<Output = Result<PathStateReceiver, RemoteStateActorStoppedError>> + Send + 'static
     {
         let (tx, rx) = oneshot::channel();
         let sender = self.actor_sender.clone();
         async move {
             sender
-                .send(ActorMessage::AddConnection(remote, conn, tx))
+                .send(ActorMessage::AddConnection(remote, conn, dial, tx))
                 .await
                 .map_err(|_| RemoteStateActorStoppedError::new())?;
             rx.await.map_err(|_| RemoteStateActorStoppedError::new())
@@ -1442,14 +1466,19 @@ enum ActorMessage {
     #[debug("ResolveRemote(..)")]
     ResolveRemote(
         EndpointAddr,
+        std::sync::Weak<DialAttempt>,
         oneshot::Sender<Result<(), AddressLookupFailed>>,
     ),
     #[debug("AddConnection(..)")]
     AddConnection(
         EndpointId,
         noq::Connection,
+        Option<Arc<DialAttempt>>,
         oneshot::Sender<PathStateReceiver>,
     ),
+    #[cfg(test)]
+    #[debug("DialHints(..)")]
+    DialHints(EndpointId, oneshot::Sender<Vec<transports::Addr>>),
     /// Re-evaluate direct addresses, e.g. after configured external addresses changed.
     DirectAddrRefresh,
     #[cfg(all(test, with_crypto_provider))]
@@ -1868,11 +1897,15 @@ impl Actor {
             ActorMessage::RelayMapChange => {
                 self.handle_relay_map_change();
             }
-            ActorMessage::ResolveRemote(addr, tx) => {
-                self.remote_map.resolve_remote(addr, tx).await;
+            ActorMessage::ResolveRemote(addr, dial, tx) => {
+                self.remote_map.resolve_dial(addr, dial, tx).await;
             }
-            ActorMessage::AddConnection(remote, conn, tx) => {
-                self.remote_map.add_connection(remote, conn, tx).await;
+            ActorMessage::AddConnection(remote, conn, dial, tx) => {
+                self.remote_map.add_connection(remote, conn, dial, tx).await;
+            }
+            #[cfg(test)]
+            ActorMessage::DialHints(remote, tx) => {
+                self.remote_map.dial_hints(remote, tx).await;
             }
             ActorMessage::DirectAddrRefresh => {
                 #[cfg(not(wasm_browser))]

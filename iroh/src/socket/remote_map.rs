@@ -14,7 +14,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 use tracing::{Span, error, trace};
 
-pub(crate) use self::remote_state::PathStateReceiver;
+pub(crate) use self::remote_state::{DialAttempt, PathStateReceiver};
 use self::remote_state::RemoteStateActor;
 pub(super) use self::remote_state::RemoteStateMessage;
 pub use self::remote_state::{
@@ -308,13 +308,24 @@ impl RemoteMap {
         }
     }
 
+    #[cfg(test)]
     pub(super) async fn resolve_remote(
         &mut self,
         addr: EndpointAddr,
         tx: oneshot::Sender<Result<(), AddressLookupFailed>>,
     ) {
+        self.resolve_dial(addr, std::sync::Weak::new(), tx).await
+    }
+
+    /// Resolves `addr` for `dial`, which stays one of the remote's live dials while it lives.
+    pub(super) async fn resolve_dial(
+        &mut self,
+        addr: EndpointAddr,
+        dial: std::sync::Weak<DialAttempt>,
+        tx: oneshot::Sender<Result<(), AddressLookupFailed>>,
+    ) {
         let EndpointAddr { id, addrs } = addr;
-        self.send_to_actor(id, RemoteStateMessage::ResolveRemote(addrs, tx))
+        self.send_to_actor(id, RemoteStateMessage::ResolveRemote(addrs, dial, tx))
             .await
     }
 
@@ -322,9 +333,21 @@ impl RemoteMap {
         &mut self,
         remote: EndpointId,
         conn: noq::Connection,
+        dial: Option<std::sync::Arc<DialAttempt>>,
         tx: oneshot::Sender<PathStateReceiver>,
     ) {
-        self.send_to_actor(remote, RemoteStateMessage::AddConnection(conn, tx))
+        self.send_to_actor(remote, RemoteStateMessage::AddConnection(conn, dial, tx))
+            .await
+    }
+
+    /// The addresses of `remote`'s live dials.
+    #[cfg(test)]
+    pub(super) async fn dial_hints(
+        &mut self,
+        remote: EndpointId,
+        tx: oneshot::Sender<Vec<super::transports::Addr>>,
+    ) {
+        self.send_to_actor(remote, RemoteStateMessage::DialHints(tx))
             .await
     }
 
@@ -573,7 +596,7 @@ mod tests {
         remote_map
             .send_to_actor(
                 endpoint_id,
-                RemoteStateMessage::ResolveRemote(BTreeSet::new(), ack_tx),
+                RemoteStateMessage::ResolveRemote(BTreeSet::new(), std::sync::Weak::new(), ack_tx),
             )
             .await;
         tokio::time::timeout(Duration::from_secs(1), ack_rx)
