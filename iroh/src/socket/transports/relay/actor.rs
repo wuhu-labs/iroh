@@ -193,8 +193,9 @@ struct ActiveRelayActor {
 /// suspension can kill a dial's socket without moving the wall clock far.
 #[derive(Debug, Default)]
 struct DialChecks {
-    /// When the last check that acted ran, and the interfaces it found, sorted.
-    acted: Option<(SystemTime, Vec<IpAddr>)>,
+    /// When the last check that acted ran, and the interfaces it found, sorted: none yet when a
+    /// suspension acted, until the first check after it.
+    acted: Option<(SystemTime, Option<Vec<IpAddr>>)>,
     /// Whether an [`ActiveRelayMessage::Retry`] ended a backoff since a connection was
     /// established.
     retried: bool,
@@ -228,28 +229,34 @@ impl DialChecks {
     ///
     /// It acts unless a check acted less than [`DIAL_CHECK_WINDOW`] ago on the same interfaces
     /// and this check is not `forced`: the last dial presents credentials the relay map no
-    /// longer holds.
+    /// longer holds. The first check after a suspension acted supplies the interfaces the
+    /// suspension's dial runs on, and does not act.
     fn acts(&mut self, now: SystemTime, mut local_ips: Vec<IpAddr>, forced: bool) -> bool {
         local_ips.sort();
         local_ips.dedup();
-        if !forced && let Some((acted, ips)) = &self.acted {
-            let young = now
+        if !forced
+            && let Some((acted, ips)) = &mut self.acted
+            && now
                 .duration_since(*acted)
-                .is_ok_and(|age| age < DIAL_CHECK_WINDOW);
-            if young && *ips == local_ips {
-                return false;
+                .is_ok_and(|age| age < DIAL_CHECK_WINDOW)
+        {
+            match ips {
+                None => {
+                    *ips = Some(local_ips);
+                    return false;
+                }
+                Some(ips) if *ips == local_ips => return false,
+                Some(_) => {}
             }
         }
-        self.acted = Some((now, local_ips));
+        self.acted = Some((now, Some(local_ips)));
         true
     }
 
-    /// A suspension made the actor dial at once at `now`: it counts as a check that acted, on
-    /// the interfaces the last one found, so the check the caller sends beside it does not
-    /// restart that dial again on the same network.
+    /// A suspension made the actor dial at once at `now`, on interfaces no check found yet:
+    /// the check the caller sends beside it supplies them.
     fn suspended(&mut self, now: SystemTime) {
-        let local_ips = self.acted.take().map(|(_, ips)| ips).unwrap_or_default();
-        self.acted = Some((now, local_ips));
+        self.acted = Some((now, None));
     }
 }
 
@@ -4191,6 +4198,45 @@ mod tests {
             "the upload drained {drained} bytes in 3 s"
         );
         Ok(())
+    }
+
+    /// The dial a suspension started runs on interfaces the first check after it supplies: that
+    /// check leaves it alone, and a later one on other interfaces restarts it.
+    #[test]
+    fn the_first_check_after_a_suspension_supplies_its_interfaces_and_a_later_change_acts() {
+        use super::{DialChecks, SystemTime};
+
+        let wifi: Vec<std::net::IpAddr> = vec![std::net::Ipv4Addr::new(192, 168, 1, 2).into()];
+        let cell: Vec<std::net::IpAddr> = vec![std::net::Ipv4Addr::new(10, 0, 0, 2).into()];
+        let t = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        let ms = Duration::from_millis(1);
+
+        let mut checks = DialChecks::default();
+        checks.suspended(t);
+        assert!(
+            !checks.acts(t + 800 * ms, wifi.clone(), false),
+            "the check the wake sent beside the suspension"
+        );
+        assert!(
+            !checks.acts(t + 1_000 * ms, wifi.clone(), false),
+            "same interfaces again"
+        );
+        assert!(
+            checks.acts(t + 2_000 * ms, cell.clone(), false),
+            "other interfaces"
+        );
+
+        let mut checks = DialChecks::default();
+        assert!(checks.acts(t, wifi.clone(), false), "no check acted yet");
+        checks.suspended(t + 100 * ms);
+        assert!(
+            !checks.acts(t + 200 * ms, cell.clone(), false),
+            "the first check after a suspension, whatever an earlier check found"
+        );
+        assert!(
+            checks.acts(t + 300 * ms, wifi, false),
+            "a later change from what it found"
+        );
     }
 
     /// A check leaves a dial or a backoff alone only if a check acted on the same interfaces less

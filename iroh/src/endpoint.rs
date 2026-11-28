@@ -4566,6 +4566,120 @@ mod tests {
         Ok(())
     }
 
+    /// One wake after a suspension, on an unchanged network, restarts a stalled redial once: the
+    /// generation restarts it, and the plain check the same call sends after it supplies the
+    /// interfaces and leaves the new dial alone.
+    #[tokio::test]
+    #[traced_test]
+    async fn a_wake_after_a_suspension_on_the_same_network_restarts_a_stalled_redial_once() -> Result
+    {
+        use std::sync::{
+            Mutex,
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+        };
+
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        use crate::test_utils::relay_proxies::run_plain_relay_server;
+
+        let (relay, _server) = run_plain_relay_server().await?;
+        let target = SocketAddr::from((Ipv4Addr::LOCALHOST, relay.port().expect("port")));
+        // Forwards every flow to the relay, but once `hold` is set takes each relay upgrade
+        // (`GET /relay`, not a report's probe) and never answers it; `upgrades` counts them.
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .std_context("bind")?;
+        let url: RelayUrl = format!("http://{}", listener.local_addr().std_context("addr")?)
+            .parse()
+            .unwrap();
+        let upgrades = Arc::new(AtomicUsize::new(0));
+        let hold = Arc::new(AtomicBool::new(false));
+        let forwarded = Arc::new(Mutex::new(Vec::<tokio::task::AbortHandle>::new()));
+        let _proxy = {
+            let (upgrades, hold, forwarded) = (upgrades.clone(), hold.clone(), forwarded.clone());
+            n0_future::task::AbortOnDropHandle::new(tokio::spawn(async move {
+                let mut held = Vec::new();
+                while let Ok((mut flow, _)) = listener.accept().await {
+                    let mut head = vec![0u8; 4096];
+                    let Ok(n) = flow.read(&mut head).await else {
+                        continue;
+                    };
+                    head.truncate(n);
+                    let upgrade = head.starts_with(b"GET /relay");
+                    if upgrade {
+                        upgrades.fetch_add(1, Ordering::SeqCst);
+                        if hold.load(Ordering::SeqCst) {
+                            held.push(flow);
+                            continue;
+                        }
+                    }
+                    let task = tokio::spawn(async move {
+                        let mut up = tokio::net::TcpStream::connect(target).await.ok()?;
+                        up.write_all(&head).await.ok()?;
+                        tokio::io::copy_bidirectional(&mut flow, &mut up).await.ok()
+                    });
+                    if upgrade {
+                        forwarded.lock().unwrap().push(task.abort_handle());
+                    }
+                }
+            }))
+        };
+        let upgrades_reach = |n: usize, within: Duration| {
+            let upgrades = upgrades.clone();
+            time::timeout(within, async move {
+                while upgrades.load(Ordering::SeqCst) < n {
+                    time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+        };
+
+        let map = RelayMap::empty();
+        map.insert(url.clone(), Arc::new(RelayConfig::new(url.clone(), None)));
+        let ep = Endpoint::builder(presets::Minimal)
+            .relay_mode(RelayMode::Custom(map))
+            .bind()
+            .await?;
+        time::timeout(Duration::from_secs(5), async {
+            while !ep
+                .home_relay_status()
+                .get()
+                .iter()
+                .any(|status| status.url() == &url && status.is_connected())
+            {
+                time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .std_context("not home on the relay")?;
+
+        // The relay flow dies and the actor's own redial stalls in its upgrade: no check acted
+        // in this failure episode.
+        hold.store(true, Ordering::SeqCst);
+        let before = upgrades.load(Ordering::SeqCst);
+        for task in forwarded.lock().unwrap().drain(..) {
+            task.abort();
+        }
+        upgrades_reach(before + 1, Duration::from_secs(3))
+            .await
+            .std_context("no redial")?;
+        time::sleep(Duration::from_millis(200)).await;
+        let stalled = upgrades.load(Ordering::SeqCst);
+        assert_eq!(stalled, before + 1, "one redial, stalled");
+
+        ep.network_change_after_suspension().await;
+        upgrades_reach(stalled + 1, Duration::from_secs(2))
+            .await
+            .std_context("the wake left the stalled redial alone")?;
+        time::sleep(Duration::from_millis(1500)).await;
+        assert_eq!(
+            upgrades.load(Ordering::SeqCst),
+            stalled + 1,
+            "the wake's plain check restarted the dial its suspension started"
+        );
+        ep.close().await;
+        Ok(())
+    }
+
     /// The nearer relay completes its upgrade and never answers a ping, while the app reports a
     /// network change every 300 ms: each check's short deadline ends an attempt before its first
     /// pong, which is recorded like a refusal, so home moves to the relay that answers, and the
