@@ -220,7 +220,9 @@ impl DialChecks {
         self.retried = false;
     }
 
-    /// Whether a retry ends the backoff: the first since a connection was established.
+    /// Whether a retry ends the backoff: the first since a connection was established that
+    /// came during a backoff. Only [`ActiveRelayActor::sleep_backoff`] asks, so a retry that
+    /// came during a dial takes nothing from the backoff after it.
     fn retry(&mut self) -> bool {
         !std::mem::replace(&mut self.retried, true)
     }
@@ -549,8 +551,11 @@ impl ActiveRelayActor {
                             debug!("Same network as a recent check that ended a wait, backing off.");
                         }
                         Some(Nudge::Retry) => {
-                            debug!("Retry asked for, ending backoff.");
-                            return true;
+                            if self.dial_checks.retry() {
+                                debug!("Retry asked for, ending backoff.");
+                                return true;
+                            }
+                            debug!("Retried once already since the last connection, backing off.");
                         }
                         None => {}
                     }
@@ -571,8 +576,8 @@ impl ActiveRelayActor {
     /// starts a new dial at once instead of waiting out [`CONNECT_TIMEOUT`] or the delay, unless
     /// [`DialChecks::acts`] says a recent check did so already.
     ///
-    /// A [`ActiveRelayMessage::Retry`] returns [`Nudge::Retry`] once since a connection was
-    /// last established, and nothing after.
+    /// A [`ActiveRelayMessage::Retry`] returns [`Nudge::Retry`]: only a backoff it ends takes
+    /// the one retry per failure episode, see [`DialChecks::retry`], and a dial ignores it.
     fn handle_msg_while_disconnected(&mut self, msg: ActiveRelayMessage) -> Option<Nudge> {
         match msg {
             ActiveRelayMessage::SetHomeRelay(is_home) => {
@@ -584,12 +589,7 @@ impl ActiveRelayActor {
                     suspended: self.take_suspension(),
                 });
             }
-            ActiveRelayMessage::Retry => {
-                if self.dial_checks.retry() {
-                    return Some(Nudge::Retry);
-                }
-                debug!("Retried once already since the last connection, backing off.");
-            }
+            ActiveRelayMessage::Retry => return Some(Nudge::Retry),
             #[cfg(test)]
             ActiveRelayMessage::GetLocalAddr(sender) => {
                 sender.send(None).ok();
@@ -2936,6 +2936,44 @@ mod tests {
         assert!(
             failures.get().contains_key(&url),
             "a connection without a pong cleared the record"
+        );
+        Ok(())
+    }
+
+    /// A retry during a dial leaves the one retry per failure episode alone: when that attempt
+    /// fails, the next retry still ends the backoff.
+    #[tokio::test]
+    #[traced_test]
+    async fn a_retry_during_a_dial_leaves_the_backoff_after_it_to_the_next_retry() -> Result {
+        // A relay that accepts the connection and never answers: the dial waits out its timeout.
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
+        let port = listener.local_addr()?.port();
+        let _relay = AbortOnDropHandle::new(tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                held.push(stream);
+            }
+        }));
+        let url: RelayUrl = format!("http://127.0.0.1:{port}").parse()?;
+        let (mut actor, channels) = test_actor(url.clone(), map_of(&url));
+        tokio::time::pause();
+        let retry = || async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            channels.inbox.send(ActiveRelayMessage::Retry).await.ok();
+        };
+
+        let (dial, ()) = tokio::join!(actor.run_dialing(), retry());
+        assert!(
+            matches!(dial, Some(Err(_))),
+            "the dial to a silent relay did not fail"
+        );
+
+        let started = tokio::time::Instant::now();
+        let (keep, ()) = tokio::join!(actor.sleep_backoff(Duration::from_secs(10)), retry());
+        assert!(
+            keep && started.elapsed() < Duration::from_secs(1),
+            "the retry during the dial used up the backoff's: it ended after {:?}",
+            started.elapsed()
         );
         Ok(())
     }
