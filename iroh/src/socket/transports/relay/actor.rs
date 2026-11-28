@@ -681,9 +681,10 @@ impl ActiveRelayActor {
                         ActiveRelayMessage::CheckConnection { local_ips } => {
                             match client_stream.local_addr() {
                                 Some(addr) if local_ips.contains(&addr.ip()) => {
-                                    let data = state.ping_tracker.new_ping();
-                                    let fut = client_sink.send(ClientToRelayMsg::Ping(data));
-                                    self.run_sending(fut, &mut state, &mut client_stream).await?;
+                                    if let Some(data) = state.ping_tracker.check() {
+                                        let fut = client_sink.send(ClientToRelayMsg::Ping(data));
+                                        self.run_sending(fut, &mut state, &mut client_stream).await?;
+                                    }
                                 }
                                 Some(_) => break Err(e!(RunError::LocalIpInvalid)),
                                 None => break Err(e!(RunError::LocalAddrMissing)),
@@ -2125,6 +2126,37 @@ mod tests {
             .std_context("actor task still running")?
             .std_context("actor task failed")?;
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_connection_check_coalesces_and_fits_its_budget_before_a_round_trip_was_measured() {
+        tokio::time::pause();
+        let mut tracker = PingTracker::default();
+        let started = tokio::time::Instant::now();
+        assert!(tracker.check().is_some());
+        assert!(tracker.check().is_none(), "the outstanding ping answers");
+        tracker.timeout().await;
+        let within_budget = |elapsed: Duration| {
+            elapsed.abs_diff(Duration::from_millis(1500)) < Duration::from_millis(10)
+        };
+        assert!(within_budget(started.elapsed()), "{:?}", started.elapsed());
+
+        let started = tokio::time::Instant::now();
+        let _ = tracker.new_ping();
+        assert!(tracker.check().is_none(), "the outstanding ping answers");
+        tracker.timeout().await;
+        assert!(
+            within_budget(started.elapsed()),
+            "the check brings the ping's 5s deadline in: {:?}",
+            started.elapsed()
+        );
+
+        let data = tracker.new_ping();
+        tracker.pong_received(data);
+        assert!(
+            tracker.check().is_some(),
+            "no ping outstanding: a check sends one"
+        );
     }
 
     #[tokio::test]

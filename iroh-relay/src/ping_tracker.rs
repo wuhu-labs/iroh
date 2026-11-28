@@ -7,6 +7,9 @@ const PING_TIMEOUT: Duration = Duration::from_secs(5);
 /// Minimum timeout for an RTT-based health check ping.
 const MIN_HEALTH_CHECK_TIMEOUT: Duration = Duration::from_millis(500);
 
+/// Timeout of a [`PingTracker::check`] while no round trip was measured yet.
+const UNMEASURED_CHECK_TIMEOUT: Duration = Duration::from_millis(1500);
+
 /// Tracks pings on a single relay connection.
 ///
 /// Only the last ping needs is useful, any previously sent ping is forgotten and ignored.
@@ -78,6 +81,24 @@ impl PingTracker {
             self.last_rtt = Some(rtt);
             self.inner = None;
         }
+    }
+
+    /// Makes the connection prove itself soon, as after a network change, and returns the data of
+    /// the ping to send, if one is needed.
+    ///
+    /// Calls coalesce: a ping outstanding is not replaced, its deadline is only brought in to the
+    /// check's. The deadline is the [`Self::ping_timeout`] of the measured round trip, or
+    /// [`UNMEASURED_CHECK_TIMEOUT`] while none was measured.
+    pub fn check(&mut self) -> Option<[u8; 8]> {
+        let timeout = match self.last_rtt {
+            Some(_) => self.ping_timeout(),
+            None => UNMEASURED_CHECK_TIMEOUT.min(self.max_timeout),
+        };
+        if let Some(inner) = &mut self.inner {
+            inner.deadline = inner.deadline.min(Instant::now() + timeout);
+            return None;
+        }
+        Some(self.new_ping_with_timeout(timeout))
     }
 
     /// Returns the timeout for the next ping.

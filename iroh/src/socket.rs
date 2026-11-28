@@ -1789,6 +1789,9 @@ impl Actor {
     async fn handle_actor_message(&mut self, msg: ActorMessage) {
         match msg {
             ActorMessage::NetworkChange => {
+                // The interfaces may show no change while the relay socket went silent (a phone
+                // waking on the same Wi-Fi): the relays prove themselves either way.
+                self.transports_network_change.check_relay_connection();
                 self.network_monitor.network_change().await.ok();
             }
             ActorMessage::RelayMapChange => {

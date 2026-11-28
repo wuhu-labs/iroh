@@ -4228,4 +4228,159 @@ mod tests {
 
         Ok(())
     }
+
+    /// A TCP forwarder to `target` that can go silent on the flows it holds: their bytes are
+    /// dropped both ways, with no FIN or RST, while new flows still pass.
+    struct SilencingProxy {
+        url: RelayUrl,
+        flows: Arc<std::sync::atomic::AtomicUsize>,
+        silenced_below: Arc<std::sync::atomic::AtomicUsize>,
+        _task: n0_future::task::AbortOnDropHandle<()>,
+    }
+
+    impl SilencingProxy {
+        async fn spawn(target: SocketAddr) -> Self {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+            let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+                .await
+                .unwrap();
+            let url = format!("https://{}", listener.local_addr().unwrap())
+                .parse()
+                .unwrap();
+            let flows = Arc::new(AtomicUsize::new(0));
+            let silenced_below = Arc::new(AtomicUsize::new(0));
+            let (counter, silenced) = (flows.clone(), silenced_below.clone());
+            let task = tokio::spawn(async move {
+                loop {
+                    let (client, _) = listener.accept().await.unwrap();
+                    let flow = counter.fetch_add(1, Ordering::SeqCst);
+                    let relay = tokio::net::TcpStream::connect(target).await.unwrap();
+                    let (client_read, client_write) = client.into_split();
+                    let (relay_read, relay_write) = relay.into_split();
+                    for (mut from, mut to) in [
+                        (
+                            Box::new(client_read) as Box<dyn tokio::io::AsyncRead + Unpin + Send>,
+                            Box::new(relay_write) as Box<dyn tokio::io::AsyncWrite + Unpin + Send>,
+                        ),
+                        (Box::new(relay_read), Box::new(client_write)),
+                    ] {
+                        let silenced = silenced.clone();
+                        tokio::spawn(async move {
+                            let mut buf = vec![0u8; 16 * 1024];
+                            loop {
+                                let n = match from.read(&mut buf).await {
+                                    Ok(0) | Err(_) => {
+                                        std::future::pending::<()>().await;
+                                        return;
+                                    }
+                                    Ok(n) => n,
+                                };
+                                if flow >= silenced.load(Ordering::SeqCst)
+                                    && to.write_all(&buf[..n]).await.is_err()
+                                {
+                                    return;
+                                }
+                            }
+                        });
+                    }
+                }
+            });
+            Self {
+                url,
+                flows,
+                silenced_below,
+                _task: n0_future::task::AbortOnDropHandle::new(task),
+            }
+        }
+
+        fn flows(&self) -> usize {
+            self.flows.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        fn silence_existing_flows(&self) {
+            self.silenced_below
+                .store(self.flows(), std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    async fn bind_through(proxy: &SilencingProxy) -> Result<Endpoint> {
+        let ep = Endpoint::builder(presets::Minimal)
+            .relay_mode(RelayMode::Custom(RelayMap::from(proxy.url.clone())))
+            .ca_tls_config(CaTlsConfig::insecure_skip_verify())
+            .bind()
+            .await?;
+        time::timeout(Duration::from_secs(5), ep.online())
+            .await
+            .std_context("home relay not connected within 5s")?;
+        Ok(ep)
+    }
+
+    /// A network change the interfaces do not show (a phone waking on the same Wi-Fi whose
+    /// router dropped the relay flow) still makes the home relay prove itself: a socket gone
+    /// silent is redialled within 2s, not at the next 15s ping.
+    #[tokio::test]
+    #[traced_test]
+    async fn network_change_redials_a_home_relay_whose_socket_went_silent() -> Result {
+        let (_relay_map, _relay_url, server) = run_relay_server().await?;
+        let proxy = SilencingProxy::spawn(server.https_addr().expect("configured")).await;
+        let ep = bind_through(&proxy).await?;
+        let connected = ep.metrics().socket.relay_conns_success.get();
+
+        proxy.silence_existing_flows();
+        let started = Instant::now();
+        ep.network_change().await;
+        time::timeout(Duration::from_secs(2), async {
+            while ep.metrics().socket.relay_conns_success.get() == connected {
+                time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .std_context("home relay not redialled within 2s of the network change")?;
+        assert_eq!(
+            ep.metrics().socket.relay_conns_success.get(),
+            connected + 1,
+            "one redial"
+        );
+        info!("redialled after {:?}", started.elapsed());
+        Ok(())
+    }
+
+    /// Network changes on a healthy home relay connection leave it alone however often they
+    /// come: each sends at most one ping (none while one is outstanding), and none redials.
+    #[tokio::test]
+    #[traced_test]
+    async fn network_changes_on_a_healthy_home_relay_ping_it_and_keep_its_connection() -> Result {
+        let (_relay_map, _relay_url, server) = run_relay_server().await?;
+        let proxy = SilencingProxy::spawn(server.https_addr().expect("configured")).await;
+        let ep = bind_through(&proxy).await?;
+        let pings = || server.metrics().server.got_ping.get();
+        time::timeout(Duration::from_secs(2), async {
+            while pings() == 0 {
+                time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .std_context("no first ping")?;
+        let before = pings();
+
+        for _ in 0..10 {
+            ep.network_change().await;
+            time::sleep(Duration::from_millis(100)).await;
+        }
+        time::sleep(Duration::from_millis(200)).await;
+        let sent = pings() - before;
+        assert!(
+            (1..=10).contains(&sent),
+            "{sent} pings for ten network changes"
+        );
+        assert_eq!(
+            ep.metrics().socket.relay_conns_success.get(),
+            1,
+            "the connection stays"
+        );
+        Ok(())
+    }
 }
