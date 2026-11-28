@@ -397,7 +397,10 @@ impl ActiveRelayActor {
                         debug!("Inbox closed, shutdown.");
                         return false;
                     };
-                    self.handle_msg_while_disconnected(msg);
+                    if self.handle_msg_while_disconnected(msg) {
+                        debug!("Network changed, ending backoff.");
+                        return true;
+                    }
                 }
                 _ = &mut self.inactive_timeout, if !self.is_home_relay => {
                     debug!(?RELAY_INACTIVE_CLEANUP_TIME, "Inactive, exiting.");
@@ -409,12 +412,16 @@ impl ActiveRelayActor {
     }
 
     /// Handles an inbox message while not connected to the relay server.
-    fn handle_msg_while_disconnected(&mut self, msg: ActiveRelayMessage) {
+    ///
+    /// Returns `true` for a [`ActiveRelayMessage::CheckConnection`]: the network changed, so
+    /// a dial in flight may be stuck on a dead socket and a backoff delay is stale; the caller
+    /// starts a new dial at once instead of waiting out [`CONNECT_TIMEOUT`] or the delay.
+    fn handle_msg_while_disconnected(&mut self, msg: ActiveRelayMessage) -> bool {
         match msg {
             ActiveRelayMessage::SetHomeRelay(is_home) => {
                 self.set_home_relay(is_home);
             }
-            ActiveRelayMessage::CheckConnection { .. } => {}
+            ActiveRelayMessage::CheckConnection { .. } => return true,
             #[cfg(test)]
             ActiveRelayMessage::GetLocalAddr(sender) => {
                 sender.send(None).ok();
@@ -424,6 +431,7 @@ impl ActiveRelayActor {
                 drop(sender);
             }
         }
+        false
     }
 
     fn build_backoff() -> impl Backoff {
@@ -533,7 +541,10 @@ impl ActiveRelayActor {
                         debug!("Inbox closed, shutdown.");
                         break None;
                     };
-                    self.handle_msg_while_disconnected(msg);
+                    if self.handle_msg_while_disconnected(msg) {
+                        debug!("Network changed, restarting dial.");
+                        dialing_fut.set(self.dial_relay());
+                    }
                 }
                 _ = send_datagram_flush.tick() => {
                     self.reset_inactive_timeout();
@@ -2142,25 +2153,24 @@ mod tests {
         assert!(res.is_err(), "ping timeout should only happen once");
     }
 
-    #[tokio::test]
-    #[traced_test]
-    async fn test_prio_inbox_answered_during_backoff() {
-        tokio::time::pause();
-        let secret_key = SecretKey::from_bytes(&[1u8; 32]);
-        let peer = SecretKey::from_bytes(&[2u8; 32]).public();
-        let url: RelayUrl = "https://relay.invalid".parse().unwrap();
+    /// An [`ActiveRelayActor`] for an undialable relay, with its two inboxes.
+    fn undialable_actor() -> (
+        ActiveRelayActor,
+        mpsc::Sender<ActiveRelayPrioMessage>,
+        mpsc::Sender<ActiveRelayMessage>,
+    ) {
         let (prio_inbox_tx, prio_inbox_rx) = mpsc::channel(8);
-        let (_inbox_tx, inbox_rx) = mpsc::channel(16);
+        let (inbox_tx, inbox_rx) = mpsc::channel(16);
         let (_send_datagram_tx, send_datagram_rx) = mpsc::channel(16);
         let (recv_datagram_tx, _recv_datagram_rx) = mpsc::channel(16);
         let opts = ActiveRelayActorOptions {
-            url,
+            url: "https://relay.invalid".parse().unwrap(),
             prio_inbox_: prio_inbox_rx,
             inbox: inbox_rx,
             relay_datagrams_send: send_datagram_rx,
             relay_datagrams_recv: recv_datagram_tx,
             connection_opts: RelayConnectionOptions {
-                secret_key,
+                secret_key: SecretKey::from_bytes(&[1u8; 32]),
                 dns_resolver: DnsResolver::new(),
                 proxy_url: None,
                 prefer_ipv6: Arc::new(AtomicBool::new(true)),
@@ -2173,7 +2183,15 @@ mod tests {
             metrics: Default::default(),
             my_relay: Default::default(),
         };
-        let mut actor = ActiveRelayActor::new(opts);
+        (ActiveRelayActor::new(opts), prio_inbox_tx, inbox_tx)
+    }
+
+    #[tokio::test]
+    #[traced_test]
+    async fn test_prio_inbox_answered_during_backoff() {
+        tokio::time::pause();
+        let peer = SecretKey::from_bytes(&[2u8; 32]).public();
+        let (mut actor, prio_inbox_tx, _inbox_tx) = undialable_actor();
 
         let backoff = tokio::spawn(async move {
             let keep_running = actor.sleep_backoff(Duration::from_secs(10)).await;
@@ -2198,6 +2216,105 @@ mod tests {
         // The backoff itself still runs to completion.
         let (_actor, keep_running) = backoff.await.expect("backoff task panicked");
         assert!(keep_running, "backoff should complete normally");
+    }
+
+    /// A connection check means the network changed: the backoff delay ends and the
+    /// actor dials again at once.
+    #[tokio::test]
+    #[traced_test]
+    async fn check_connection_ends_backoff() {
+        tokio::time::pause();
+        let (mut actor, _prio_inbox_tx, inbox_tx) = undialable_actor();
+
+        let backoff =
+            tokio::spawn(async move { actor.sleep_backoff(Duration::from_secs(10)).await });
+        inbox_tx
+            .send(ActiveRelayMessage::CheckConnection {
+                local_ips: Vec::new(),
+            })
+            .await
+            .expect("actor alive");
+
+        let keep_running = tokio::time::timeout(Duration::from_secs(1), backoff)
+            .await
+            .expect("backoff still waiting 1s into a 10s delay after a connection check")
+            .expect("backoff task panicked");
+        assert!(
+            keep_running,
+            "a connection check retries, it does not shut down"
+        );
+    }
+
+    /// A connection check during a dial that the relay never answers abandons that dial
+    /// and starts a new one, instead of waiting out the 10s connect timeout.
+    #[tokio::test]
+    #[traced_test]
+    async fn check_connection_restarts_a_stalled_dial() -> Result {
+        let (_relay_map, relay_url, server) = test_utils::run_relay_server().await?;
+        let relay_addr = server.https_addr().expect("configured");
+        let (peer_endpoint, _echo_endpoint_task) = start_echo_endpoint(relay_url);
+
+        // Accepts the first connection and never answers it; forwards later ones to the relay.
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .std_context("bind proxy")?;
+        let proxy_url: RelayUrl = format!("https://{}", listener.local_addr().unwrap())
+            .parse()
+            .unwrap();
+        let (stalled_tx, stalled_rx) = oneshot::channel();
+        let _proxy = AbortOnDropHandle::new(tokio::spawn(async move {
+            let (_stalled, _) = listener.accept().await.expect("accept");
+            stalled_tx.send(()).ok();
+            let mut forwards = tokio::task::JoinSet::new();
+            loop {
+                let (mut client, _) = listener.accept().await.expect("accept");
+                forwards.spawn(async move {
+                    let mut relay = tokio::net::TcpStream::connect(relay_addr)
+                        .await
+                        .expect("connect relay");
+                    tokio::io::copy_bidirectional(&mut client, &mut relay)
+                        .await
+                        .ok();
+                });
+            }
+        }));
+
+        let (datagram_recv_tx, mut datagram_recv_rx) = mpsc::channel(16);
+        let (send_datagram_tx, send_datagram_rx) = mpsc::channel(16);
+        let (_prio_inbox_tx, prio_inbox_rx) = mpsc::channel(8);
+        let (inbox_tx, inbox_rx) = mpsc::channel(16);
+        let _task = start_active_relay_actor(
+            SecretKey::from_bytes(&[1u8; 32]),
+            CancellationToken::new(),
+            proxy_url.clone(),
+            prio_inbox_rx,
+            inbox_rx,
+            send_datagram_rx,
+            datagram_recv_tx,
+            Default::default(),
+            info_span!("actor-under-test"),
+        );
+
+        stalled_rx.await.std_context("first dial never arrived")?;
+        inbox_tx
+            .send(ActiveRelayMessage::CheckConnection {
+                local_ips: Vec::new(),
+            })
+            .await
+            .std_context("send check connection")?;
+
+        let hello = RelaySendItem {
+            remote_endpoint: peer_endpoint,
+            url: proxy_url,
+            datagrams: Datagrams::from(b"hello"),
+        };
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            send_recv_echo(hello, &send_datagram_tx, &mut datagram_recv_rx),
+        )
+        .await
+        .std_context("no echo 5s after the connection check")??;
+        Ok(())
     }
 
     #[test]
