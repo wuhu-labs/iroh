@@ -1308,10 +1308,11 @@ impl EndpointInner {
         removed
     }
 
-    /// Call to notify the system of potential network changes.
-    pub(crate) async fn network_change(&self) {
+    /// Call to notify the system of potential network changes, after a suspension of the
+    /// device if `after_suspension`.
+    pub(crate) async fn network_change(&self, after_suspension: bool) {
         self.actor_sender
-            .send(ActorMessage::NetworkChange)
+            .send(ActorMessage::NetworkChange { after_suspension })
             .await
             .ok();
     }
@@ -1400,7 +1401,9 @@ impl EndpointInner {
 #[derive(derive_more::Debug)]
 #[allow(clippy::enum_variant_names)]
 enum ActorMessage {
-    NetworkChange,
+    NetworkChange {
+        after_suspension: bool,
+    },
     RelayMapChange,
     #[debug("ResolveRemote(..)")]
     ResolveRemote(
@@ -1688,7 +1691,7 @@ impl Actor {
             if let Err(err) = self.transports_network_change.rebind() {
                 warn!("failed to rebind transports: {err:?}");
             }
-            self.transports_network_change.check_relay_connection();
+            self.transports_network_change.check_relay_connection(false);
 
             #[cfg(not(wasm_browser))]
             self.sock.dns_resolver.reset();
@@ -1812,10 +1815,11 @@ impl Actor {
     /// Returns `true` if it was a shutdown.
     async fn handle_actor_message(&mut self, msg: ActorMessage) {
         match msg {
-            ActorMessage::NetworkChange => {
+            ActorMessage::NetworkChange { after_suspension } => {
                 // The interfaces may show no change while the relay socket went silent (a phone
                 // waking on the same Wi-Fi): the relays prove themselves either way.
-                self.transports_network_change.check_relay_connection();
+                self.transports_network_change
+                    .check_relay_connection(after_suspension);
                 self.network_monitor.network_change().await.ok();
             }
             ActorMessage::RelayMapChange => {

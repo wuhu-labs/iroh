@@ -1691,7 +1691,22 @@ impl Endpoint {
             debug!("Attempting to notify a closed endpoint about a network change. Ignoring.");
             return;
         }
-        self.inner.network_change().await;
+        self.inner.network_change(false).await;
+    }
+
+    /// Notifies the endpoint of a potential network change after the device was suspended.
+    ///
+    /// Like [`Self::network_change`], and every relay dial in flight is restarted: on the same
+    /// interfaces, [`Self::network_change`] leaves a dial that an earlier call started to finish
+    /// within its budget, but a suspension can have killed its socket.
+    ///
+    /// If the endpoint is closed, this method will log a warning and ignore the request.
+    pub async fn network_change_after_suspension(&self) {
+        if self.is_closed() {
+            debug!("Attempting to notify a closed endpoint about a network change. Ignoring.");
+            return;
+        }
+        self.inner.network_change(true).await;
     }
 
     // # Methods to update internal state.

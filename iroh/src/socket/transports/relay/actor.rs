@@ -94,11 +94,11 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const UNDELIVERABLE_DATAGRAM_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// How long a dial a connection check started is left alone by later checks that find the
-/// same interfaces.
+/// same interfaces: the dial's own budget, [`CONNECT_TIMEOUT`].
 ///
 /// Apps report network changes every few seconds; restarting the dial at each one would keep
 /// a relay whose handshake takes longer than that from ever connecting.
-const DIAL_CHECK_WINDOW: Duration = Duration::from_secs(5);
+const DIAL_CHECK_WINDOW: Duration = CONNECT_TIMEOUT;
 
 /// Timeout for closing the relay connection gracefully.
 ///
@@ -171,13 +171,17 @@ struct ActiveRelayActor {
     upgrade_failures: RelayUpgradeFailures,
     /// Which check, if any, started the dial in flight.
     dial_checks: DialChecks,
+    /// The auth token the dial in flight presents.
+    dial_token: Option<String>,
 }
 
 /// Remembers the connection check that started the dial in flight, so later checks on the same
-/// network leave that dial to finish.
+/// network leave that dial to finish within its budget.
 ///
 /// Its age is wall-clock time: a monotonic clock may stop while the device sleeps, and a dial
-/// started before a sleep has to be restarted by the first check after it.
+/// started before a sleep has to be restarted by the first check after it. A caller that knows
+/// the device was suspended says so, and that check restarts the dial whatever its age: a
+/// short suspension can kill a dial's socket without moving the wall clock far.
 #[derive(Debug, Default)]
 struct DialChecks {
     /// When the check that started the dial in flight ran, and the interfaces it found, sorted.
@@ -201,11 +205,13 @@ impl DialChecks {
     /// then records as having started.
     ///
     /// It leaves the dial alone only if a check started that dial less than
-    /// [`DIAL_CHECK_WINDOW`] ago and found the same interfaces.
-    fn restarts(&mut self, now: SystemTime, mut local_ips: Vec<IpAddr>) -> bool {
+    /// [`DIAL_CHECK_WINDOW`] ago and found the same interfaces, and this check is not `forced`:
+    /// the caller says the device was suspended, or the dial presents credentials the relay map
+    /// no longer holds.
+    fn restarts(&mut self, now: SystemTime, mut local_ips: Vec<IpAddr>, forced: bool) -> bool {
         local_ips.sort();
         local_ips.dedup();
-        if let Some((started, ips)) = &self.started_by {
+        if !forced && let Some((started, ips)) = &self.started_by {
             let young = now
                 .duration_since(*started)
                 .is_ok_and(|age| age < DIAL_CHECK_WINDOW);
@@ -228,7 +234,13 @@ enum ActiveRelayMessage {
     /// socket with an IP address in this list the relay server will be pinged.  If the
     /// connection uses a local socket with an IP address not in this list the server will
     /// always re-connect.
-    CheckConnection { local_ips: Vec<IpAddr> },
+    ///
+    /// With `after_suspension`, the caller knows the device was suspended: a dial in flight is
+    /// restarted whatever started it.
+    CheckConnection {
+        local_ips: Vec<IpAddr>,
+        after_suspension: bool,
+    },
     /// Sets this relay as the home relay, or not.
     SetHomeRelay(bool),
     #[cfg(test)]
@@ -354,6 +366,7 @@ impl ActiveRelayActor {
             my_relay,
             upgrade_failures,
             dial_checks: DialChecks::default(),
+            dial_token: None,
         }
     }
 
@@ -473,7 +486,7 @@ impl ActiveRelayActor {
                         debug!("Inbox closed, shutdown.");
                         return false;
                     };
-                    if let Some(local_ips) = self.handle_msg_while_disconnected(msg) {
+                    if let Some((local_ips, _)) = self.handle_msg_while_disconnected(msg) {
                         debug!("Network changed, ending backoff.");
                         self.dial_checks.check_started_dial(SystemTime::now(), local_ips);
                         return true;
@@ -494,12 +507,18 @@ impl ActiveRelayActor {
     /// so a dial in flight may be stuck on a dead socket and a backoff delay is stale; the caller
     /// starts a new dial at once instead of waiting out [`CONNECT_TIMEOUT`] or the delay, unless
     /// [`DialChecks::restarts`] leaves a dial a check started alone.
-    fn handle_msg_while_disconnected(&mut self, msg: ActiveRelayMessage) -> Option<Vec<IpAddr>> {
+    fn handle_msg_while_disconnected(
+        &mut self,
+        msg: ActiveRelayMessage,
+    ) -> Option<(Vec<IpAddr>, bool)> {
         match msg {
             ActiveRelayMessage::SetHomeRelay(is_home) => {
                 self.set_home_relay(is_home);
             }
-            ActiveRelayMessage::CheckConnection { local_ips } => return Some(local_ips),
+            ActiveRelayMessage::CheckConnection {
+                local_ips,
+                after_suspension,
+            } => return Some((local_ips, after_suspension)),
             #[cfg(test)]
             ActiveRelayMessage::GetLocalAddr(sender) => {
                 sender.send(None).ok();
@@ -619,8 +638,11 @@ impl ActiveRelayActor {
                         debug!("Inbox closed, shutdown.");
                         break None;
                     };
-                    if let Some(local_ips) = self.handle_msg_while_disconnected(msg) {
-                        if self.dial_checks.restarts(SystemTime::now(), local_ips) {
+                    if let Some((local_ips, after_suspension)) =
+                        self.handle_msg_while_disconnected(msg)
+                    {
+                        let forced = after_suspension || self.dial_token != self.current_token();
+                        if self.dial_checks.restarts(SystemTime::now(), local_ips, forced) {
                             debug!("Network changed, restarting dial.");
                             dialing_fut.set(self.dial_relay());
                         } else {
@@ -646,19 +668,23 @@ impl ActiveRelayActor {
         }
     }
 
+    /// The auth token the relay map holds for this relay now.
+    fn current_token(&self) -> Option<String> {
+        self.relay_map
+            .get(&self.url)
+            .and_then(|config| config.auth_token.clone())
+    }
+
     /// Returns a future which will complete once connected to the relay server.
     ///
     /// The future only completes once the connection is established and retries
     /// connections.  It currently does not ever return `Err` as the retries continue
     /// forever.
     // This is using `impl Future` to return a future without a reference to self.
-    fn dial_relay(&self) -> impl Future<Output = Result<Client, DialError>> + use<> {
+    fn dial_relay(&mut self) -> impl Future<Output = Result<Client, DialError>> + use<> {
         let mut client_builder = self.relay_client_builder.clone();
-        if let Some(token) = self
-            .relay_map
-            .get(&self.url)
-            .and_then(|config| config.auth_token.clone())
-        {
+        self.dial_token = self.current_token();
+        if let Some(token) = self.dial_token.clone() {
             client_builder = client_builder.auth_token(token);
         }
         async move {
@@ -934,7 +960,7 @@ impl ActiveRelayActor {
                         .set_status(&self.url, RelayConnectionState::Connected);
                 }
             }
-            ActiveRelayMessage::CheckConnection { local_ips } => match local_addr {
+            ActiveRelayMessage::CheckConnection { local_ips, .. } => match local_addr {
                 Some(addr) if local_ips.contains(&addr.ip()) => {
                     state.checked = true;
                     if let Some(data) = state.ping_tracker.check() {
@@ -1099,7 +1125,9 @@ pub(super) enum RelayActorMessage {
     ///
     /// Sent after a major network change to detect broken connections faster
     /// using RTT-based timeouts instead of the default 5s ping timeout.
-    CheckConnectionAfterNetworkChange,
+    CheckConnectionAfterNetworkChange {
+        after_suspension: bool,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -1476,8 +1504,8 @@ impl RelayActor {
             RelayActorMessage::MaybeCloseRelaysOnRebind => {
                 self.maybe_close_relays_on_rebind().await;
             }
-            RelayActorMessage::CheckConnectionAfterNetworkChange => {
-                self.check_connection_after_network_change().await;
+            RelayActorMessage::CheckConnectionAfterNetworkChange { after_suspension } => {
+                self.send_check_connection(after_suspension).await;
             }
         }
     }
@@ -1668,24 +1696,19 @@ impl RelayActor {
         handle
     }
 
-    /// Triggers an immediate health check on all relay connections after a network change.
-    async fn check_connection_after_network_change(&mut self) {
-        self.send_check_connection().await;
-    }
-
     /// Closes the relay connections not originating from a local IP address.
     ///
     /// Called in response to a rebind, any relay connection originating from an address
     /// that's not known to be currently a local IP address should be closed.  All the other
     /// relay connections are pinged.
     async fn maybe_close_relays_on_rebind(&mut self) {
-        self.send_check_connection().await;
+        self.send_check_connection(false).await;
         self.log_active_relay();
     }
 
     /// Sends a [`ActiveRelayMessage::CheckConnection`] to all active relays with current
     /// local IPs.
-    async fn send_check_connection(&self) {
+    async fn send_check_connection(&self, after_suspension: bool) {
         #[cfg(not(wasm_browser))]
         let ifs = interfaces::State::new().await;
         #[cfg(not(wasm_browser))]
@@ -1704,7 +1727,10 @@ impl RelayActor {
             async move {
                 handle
                     .inbox_addr
-                    .send(ActiveRelayMessage::CheckConnection { local_ips })
+                    .send(ActiveRelayMessage::CheckConnection {
+                        local_ips,
+                        after_suspension,
+                    })
                     .await
                     .ok();
             }
@@ -2061,6 +2087,7 @@ mod tests {
         inbox_tx
             .send(ActiveRelayMessage::CheckConnection {
                 local_ips: vec![local_addr.ip()],
+                after_suspension: false,
             })
             .await
             .std_context("send check connection message")?;
@@ -2089,6 +2116,7 @@ mod tests {
         inbox_tx
             .send(ActiveRelayMessage::CheckConnection {
                 local_ips: Vec::new(),
+                after_suspension: false,
             })
             .await
             .std_context("send check connection msg")?;
@@ -2236,7 +2264,9 @@ mod tests {
         for _ in 0..100 {
             assert!(
                 msg_tx
-                    .send(RelayActorMessage::CheckConnectionAfterNetworkChange)
+                    .send(RelayActorMessage::CheckConnectionAfterNetworkChange {
+                        after_suspension: false
+                    })
                     .await
                     .is_ok(),
                 "relay actor alive"
@@ -2532,6 +2562,7 @@ mod tests {
             .inbox
             .send(ActiveRelayMessage::CheckConnection {
                 local_ips: Vec::new(),
+                after_suspension: false,
             })
             .await
             .expect("actor alive");
@@ -2600,6 +2631,7 @@ mod tests {
         inbox_tx
             .send(ActiveRelayMessage::CheckConnection {
                 local_ips: Vec::new(),
+                after_suspension: false,
             })
             .await
             .std_context("send check connection")?;
@@ -2658,6 +2690,7 @@ mod tests {
             .inbox
             .send(ActiveRelayMessage::CheckConnection {
                 local_ips: Vec::new(),
+                after_suspension: false,
             })
             .await
             .std_context("send check connection")?;
@@ -2791,8 +2824,10 @@ mod tests {
         let metrics = actor.metrics.clone();
         let failed = || metrics.relay_conns_failed.get() as usize;
         let _actor = AbortOnDropHandle::new(tokio::spawn(actor.run()));
-        let check =
-            |local_ips: Vec<std::net::IpAddr>| ActiveRelayMessage::CheckConnection { local_ips };
+        let check = |local_ips: Vec<std::net::IpAddr>| ActiveRelayMessage::CheckConnection {
+            local_ips,
+            after_suspension: false,
+        };
 
         // Each refused dial grows the backoff; a check ends each wait so this takes no time.
         tokio::time::timeout(Duration::from_secs(5), async {
@@ -2874,6 +2909,7 @@ mod tests {
             .inbox
             .send(ActiveRelayMessage::CheckConnection {
                 local_ips: Vec::new(),
+                after_suspension: false,
             })
             .await
             .std_context("send check connection")?;
@@ -2998,6 +3034,7 @@ mod tests {
                     .inbox
                     .send(ActiveRelayMessage::CheckConnection {
                         local_ips: vec![std::net::Ipv4Addr::LOCALHOST.into()],
+                        after_suspension: false,
                     })
                     .await
                     .ok();
@@ -3015,6 +3052,168 @@ mod tests {
             flows.load(Ordering::SeqCst) <= 2,
             "the first check restarts the first dial only"
         );
+        Ok(())
+    }
+
+    /// Sends a check finding the loopback interface, after a suspension if `after_suspension`.
+    async fn check_loopback(channels: &ActorChannels, after_suspension: bool) {
+        channels
+            .inbox
+            .send(ActiveRelayMessage::CheckConnection {
+                local_ips: vec![std::net::Ipv4Addr::LOCALHOST.into()],
+                after_suspension,
+            })
+            .await
+            .ok();
+    }
+
+    /// A dial a check started whose upgrade takes over 5 s (well inside its 10 s budget)
+    /// completes while checks on the same interfaces arrive every 300 ms.
+    #[tokio::test]
+    #[traced_test]
+    async fn a_check_started_dial_whose_upgrade_takes_6s_completes_under_checks_every_300ms()
+    -> Result {
+        use std::sync::atomic::Ordering;
+
+        use super::RelayConnectionState;
+
+        let (_relay_map, _relay_url, server) = test_utils::run_relay_server().await?;
+        let target = server.https_addr().expect("configured");
+        let (url, flows, _proxy) = slow_proxy(target, Duration::from_millis(3000), 0).await;
+        let (actor, channels) = test_actor(url.clone(), RelayMap::empty());
+        let home = actor.my_relay.clone();
+        home.set(url.clone(), RelayConnectionState::Connecting);
+        let _actor = AbortOnDropHandle::new(tokio::spawn(actor.run()));
+
+        let started = std::time::Instant::now();
+        tokio::time::timeout(Duration::from_millis(9500), async {
+            while !home.get().is_some_and(|status| status.is_connected()) {
+                check_loopback(&channels, false).await;
+                tokio::time::sleep(Duration::from_millis(300)).await;
+            }
+        })
+        .await
+        .std_context("a 6 s upgrade never completed under checks every 300ms")?;
+        let took = started.elapsed();
+        info!(
+            "connected after {took:?} and {} dials",
+            flows.load(Ordering::SeqCst)
+        );
+        assert!(
+            took > Duration::from_millis(5500),
+            "the upgrade took {took:?}: too fast to reach past 5 s"
+        );
+        assert!(
+            flows.load(Ordering::SeqCst) <= 2,
+            "the first check restarts the first dial only"
+        );
+        Ok(())
+    }
+
+    /// A check after a suspension restarts the dial a check started a second earlier on the same
+    /// interfaces, which a plain check leaves alone: the suspension may have killed its socket.
+    #[tokio::test]
+    #[traced_test]
+    async fn a_check_after_a_suspension_restarts_the_dial_a_check_started_on_the_same_interfaces()
+    -> Result {
+        use std::sync::atomic::Ordering;
+
+        use super::RelayConnectionState;
+
+        let (_relay_map, _relay_url, server) = test_utils::run_relay_server().await?;
+        let target = server.https_addr().expect("configured");
+        let (url, flows, _proxy) = slow_proxy(target, Duration::ZERO, 2).await;
+        let (actor, channels) = test_actor(url.clone(), RelayMap::empty());
+        let home = actor.my_relay.clone();
+        home.set(url.clone(), RelayConnectionState::Connecting);
+        let _actor = AbortOnDropHandle::new(tokio::spawn(actor.run()));
+        let flows_reach = |n: usize, within: Duration| {
+            let flows = flows.clone();
+            tokio::time::timeout(within, async move {
+                while flows.load(Ordering::SeqCst) < n {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+        };
+
+        flows_reach(1, Duration::from_secs(2))
+            .await
+            .std_context("no first dial")?;
+        check_loopback(&channels, false).await;
+        flows_reach(2, Duration::from_secs(2))
+            .await
+            .std_context("the check did not restart the first dial")?;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        check_loopback(&channels, false).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(
+            flows.load(Ordering::SeqCst),
+            2,
+            "a plain check leaves the dial a check started alone"
+        );
+        check_loopback(&channels, true).await;
+        flows_reach(3, Duration::from_secs(1))
+            .await
+            .std_context("the check after a suspension left the dial alone")?;
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !home.get().is_some_and(|status| status.is_connected()) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .std_context("not connected over the restarted dial")?;
+        Ok(())
+    }
+
+    /// A check restarts a dial a check started on the same interfaces when the relay map's token
+    /// for the relay changed since: that dial presents the old one.
+    #[tokio::test]
+    #[traced_test]
+    async fn a_check_restarts_a_dial_that_presents_a_token_the_map_no_longer_holds() -> Result {
+        use std::sync::atomic::Ordering;
+
+        #[derive(Debug)]
+        struct RecordTokens(mpsc::UnboundedSender<Option<String>>);
+
+        impl AccessControl for RecordTokens {
+            async fn on_connect(&self, request: &ClientRequest) -> Access {
+                self.0.send(request.auth_token()).ok();
+                Access::Allow
+            }
+        }
+
+        let (tokens_tx, mut tokens) = mpsc::unbounded_channel();
+        let (_relay_map, _relay_url, server) =
+            test_utils::run_relay_server_with_access(false, Arc::new(RecordTokens(tokens_tx)))
+                .await?;
+        let target = server.https_addr().expect("configured");
+        let (url, flows, _proxy) = slow_proxy(target, Duration::ZERO, 2).await;
+        let token =
+            |token: &str| Arc::new(RelayConfig::new(url.clone(), None).with_auth_token(token));
+        let relay_map = RelayMap::empty();
+        relay_map.insert(url.clone(), token("first"));
+        let (actor, channels) = test_actor(url.clone(), relay_map.clone());
+        let _actor = AbortOnDropHandle::new(tokio::spawn(actor.run()));
+        let flows_reach = |n: usize| {
+            let flows = flows.clone();
+            tokio::time::timeout(Duration::from_secs(2), async move {
+                while flows.load(Ordering::SeqCst) < n {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+        };
+        flows_reach(1).await.std_context("no first dial")?;
+        check_loopback(&channels, false).await;
+        flows_reach(2)
+            .await
+            .std_context("the check did not restart the first dial")?;
+
+        relay_map.insert(url.clone(), token("second"));
+        check_loopback(&channels, false).await;
+        let presented = tokio::time::timeout(Duration::from_secs(3), tokens.recv())
+            .await
+            .std_context("no dial reached the relay within 3 s: the check left the dial alone")?;
+        assert_eq!(presented.flatten().as_deref(), Some("second"));
         Ok(())
     }
 
@@ -3036,6 +3235,7 @@ mod tests {
         let _actor = AbortOnDropHandle::new(tokio::spawn(actor.run()));
         let check = |ip: std::net::Ipv4Addr| ActiveRelayMessage::CheckConnection {
             local_ips: vec![ip.into()],
+            after_suspension: false,
         };
         let flow = async |n: usize| {
             tokio::time::timeout(Duration::from_secs(2), async {
@@ -3193,6 +3393,7 @@ mod tests {
             .inbox
             .send(ActiveRelayMessage::CheckConnection {
                 local_ips: vec![std::net::Ipv4Addr::LOCALHOST.into()],
+                after_suspension: false,
             })
             .await
             .std_context("send check connection")?;
@@ -3208,11 +3409,12 @@ mod tests {
     }
 
     /// A check leaves a dial alone only if a check started it on the same interfaces less than
-    /// [`DIAL_CHECK_WINDOW`] of wall-clock time ago.
+    /// [`DIAL_CHECK_WINDOW`] (the dial's budget) of wall-clock time ago, and is not forced.
     #[test]
     fn a_check_restarts_a_dial_unless_a_recent_check_on_the_same_interfaces_started_it() {
-        use super::{DIAL_CHECK_WINDOW, DialChecks, SystemTime};
+        use super::{CONNECT_TIMEOUT, DIAL_CHECK_WINDOW, DialChecks, SystemTime};
 
+        assert_eq!(DIAL_CHECK_WINDOW, CONNECT_TIMEOUT);
         let wifi: Vec<std::net::IpAddr> = vec![
             std::net::Ipv4Addr::new(192, 168, 1, 2).into(),
             "2001:db8::2".parse().unwrap(),
@@ -3220,50 +3422,67 @@ mod tests {
         let cell: Vec<std::net::IpAddr> = vec![std::net::Ipv4Addr::new(10, 0, 0, 2).into()];
         let t = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
         let second = Duration::from_secs(1);
+        let ms = Duration::from_millis(1);
 
         let mut checks = DialChecks::default();
-        assert!(checks.restarts(t, wifi.clone()), "a dial no check started");
         assert!(
-            !checks.restarts(t + second, wifi.clone()),
+            checks.restarts(t, wifi.clone(), false),
+            "a dial no check started"
+        );
+        assert!(
+            !checks.restarts(t + second, wifi.clone(), false),
             "same interfaces, 1 s later"
         );
         let mut reordered = wifi.clone();
         reordered.reverse();
         assert!(
-            !checks.restarts(t + 3 * second, reordered),
+            !checks.restarts(t + 3 * second, reordered, false),
             "same interfaces in another order"
         );
         assert!(
-            checks.restarts(t + DIAL_CHECK_WINDOW, wifi.clone()),
-            "the window ends {DIAL_CHECK_WINDOW:?} after the check that started the dial"
+            !checks.restarts(t + 9_999 * ms, wifi.clone(), false),
+            "inside the dial's budget"
         );
         assert!(
-            checks.restarts(t + 6 * second, cell.clone()),
+            checks.restarts(t + DIAL_CHECK_WINDOW, wifi.clone(), false),
+            "the window ends {DIAL_CHECK_WINDOW:?} after the check that started the dial"
+        );
+        let t = t + DIAL_CHECK_WINDOW;
+        assert!(
+            checks.restarts(t + second, cell.clone(), false),
             "other interfaces"
         );
         assert!(
-            checks.restarts(t + 7 * second, wifi.clone()),
+            checks.restarts(t + 2 * second, wifi.clone(), false),
             "back on the first interfaces"
+        );
+        assert!(
+            checks.restarts(t + 3 * second, wifi.clone(), true),
+            "a forced check, 1 s after the check that started the dial, same interfaces"
+        );
+        assert!(
+            !checks.restarts(t + 4 * second, wifi.clone(), false),
+            "the dial the forced check started is left alone"
         );
 
         // A device that slept 10 minutes: a monotonic clock may have stood still, this does not.
         assert!(
-            checks.restarts(t + 600 * second, wifi.clone()),
+            checks.restarts(t + 600 * second, wifi.clone(), false),
             "after a sleep"
         );
         // A wall clock set back.
-        assert!(checks.restarts(t, wifi.clone()), "a clock set back");
+        assert!(checks.restarts(t, wifi.clone(), false), "a clock set back");
 
         checks.dial_started();
         assert!(
-            checks.restarts(t + second, wifi.clone()),
+            checks.restarts(t + second, wifi.clone(), false),
             "a dial no check started, again"
         );
 
         let mut checks = DialChecks::default();
         checks.check_started_dial(t, wifi.clone());
         assert!(
-            !checks.restarts(t + second, wifi),
+            !checks.restarts(t + second, wifi, false),
             "a dial a check started by ending a backoff"
         );
     }

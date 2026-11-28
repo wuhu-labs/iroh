@@ -520,9 +520,9 @@ impl NetworkChangeSender {
     /// Triggers an immediate relay connection health check after a network change.
     ///
     /// Uses RTT-based timeout for faster detection of broken connections.
-    pub(crate) fn check_relay_connection(&self) {
+    pub(crate) fn check_relay_connection(&self, after_suspension: bool) {
         for relay in &self.relay {
-            relay.check_connection_after_network_change();
+            relay.check_connection_after_network_change(after_suspension);
         }
     }
 
