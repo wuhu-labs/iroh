@@ -156,6 +156,11 @@ struct State {
     ///
     /// We only select a path once the path is functional in Noq.
     selected_path: Option<transports::FourTuple>,
+    /// The addresses the latest dial named ([`RemoteStateMessage::ResolveRemote`]).
+    ///
+    /// A new connection's packets go to them beside the selected path: that path may belong to
+    /// a connection still open over a relay that died, while the dial names the way that works.
+    dial_addrs: Vec<transports::Addr>,
     /// Time at which we should schedule the next holepunch attempt.
     scheduled_holepunch: Option<Instant>,
     /// When to next attempt opening paths in [`Self::pending_open_paths`].
@@ -198,6 +203,7 @@ impl RemoteStateActor {
                 paths: RemotePathState::new(metrics),
                 last_holepunch: None,
                 selected_path: Default::default(),
+                dial_addrs: Vec::new(),
                 scheduled_holepunch: None,
                 scheduled_open_path: None,
                 pending_open_paths: VecDeque::new(),
@@ -802,13 +808,26 @@ impl State {
         // though we might not have a relay transport or ip-capable transport set up.
         // So these errors must not be fatal for this actor (or even this operation).
 
+        let is_own = |addr: &transports::Addr| {
+            // The local address set is updated in the main loop so we can use `peek` here.
+            matches!(addr, transports::Addr::Ip(sockaddr)
+                if self.local_direct_addrs.peek().iter().any(|a| a.addr == *sockaddr))
+        };
         let targets = if let Some(addr) = self.selected_path.as_ref() {
-            trace!(?addr, "sending datagram to selected path");
+            trace!(?addr, dial_addrs = ?self.dial_addrs, "sending datagram to selected path and the dial's addresses");
 
             // TODO(Frando): We might want to include a local IP here in the future, if we confidently
             // know that it is the correct one.
             // See https://github.com/n0-computer/iroh/issues/4280.
-            smallvec![transports::FourTuple::from_remote(addr.remote())]
+            let selected = addr.remote();
+            let mut targets: SmallVec<[transports::FourTuple; 8]> =
+                smallvec![transports::FourTuple::from_remote(selected.clone())];
+            for addr in &self.dial_addrs {
+                if *addr != selected && !is_own(addr) {
+                    targets.push(transports::FourTuple::from_remote(addr.clone()));
+                }
+            }
+            targets
         } else {
             trace!(
                 paths = ?self.paths.addrs().collect::<Vec<_>>(),
@@ -821,15 +840,8 @@ impl State {
             let mut targets = SmallVec::new();
             for addr in self.paths.addrs() {
                 // We never want to send to our local addresses.
-                // The local address set is updated in the main loop so we can use `peek` here.
-                if let transports::Addr::Ip(sockaddr) = addr
-                    && self
-                        .local_direct_addrs
-                        .peek()
-                        .iter()
-                        .any(|a| a.addr == *sockaddr)
-                {
-                    trace!(%sockaddr, "not sending datagram to our own address");
+                if is_own(addr) {
+                    trace!(?addr, "not sending datagram to our own address");
 
                 // TODO(Frando): We might want to include a local IP here in the future, if we confidently
                 // know that it is the correct one.
@@ -872,8 +884,9 @@ impl State {
         addrs: BTreeSet<TransportAddr>,
         tx: oneshot::Sender<Result<(), AddressLookupFailed>>,
     ) {
-        let addrs = to_transports_addr(self.endpoint_id, addrs);
-        self.paths.insert_multiple(addrs, Source::App);
+        self.dial_addrs = to_transports_addr(self.endpoint_id, addrs).collect();
+        self.paths
+            .insert_multiple(self.dial_addrs.iter().cloned(), Source::App);
         self.paths.resolve_remote(tx);
         // Start Address Lookup if we have no selected path.
         self.trigger_address_lookup();
