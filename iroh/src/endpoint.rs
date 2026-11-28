@@ -1416,8 +1416,8 @@ impl Endpoint {
     /// failure, and [`RelayStatus::is_connected`] is `false`.
     ///
     /// The home relay is chosen among the relays that are not listed whenever the latest
-    /// net report reached one of those; when it reached only listed relays, the one whose
-    /// failure is oldest is chosen, so a new report moves on to the next.
+    /// net report reached one of those; when it reached only listed relays, the one home
+    /// longest ago (or never) is chosen, so a new report moves on to the next.
     ///
     /// The returned watcher only becomes disconnected once the last clone of
     /// the [`Endpoint`] is dropped.

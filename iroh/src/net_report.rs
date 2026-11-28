@@ -795,17 +795,30 @@ impl Client {
 
         // A relay whose latest connection failed before it was established is passed over
         // while the report reached another relay. If it reached only such relays, the one
-        // whose failure is oldest is preferred, so each new report moves on to the next.
+        // preferred longest ago (or never) is preferred, so each new report moves on to the
+        // next. Not the oldest failure: a relay that is no longer home may still redial.
         let failures = self.upgrade_failures.get();
         let reached_a_healthy_relay = r
             .relay_latency
             .iter()
             .any(|(_, url, _)| !failures.contains_key(url));
         if !reached_a_healthy_relay {
+            let last_preferred = |url: &RelayUrl| {
+                self.reports
+                    .prev
+                    .iter()
+                    .rev()
+                    .find(|(_, pr)| pr.preferred_relay.as_ref() == Some(url))
+                    .map(|(t, _)| *t)
+            };
             r.preferred_relay = r
                 .relay_latency
                 .iter()
-                .filter_map(|(_, url, _)| failures.get(url).map(|f| (f.at, url)))
+                .filter_map(|(_, url, _)| {
+                    failures
+                        .get(url)
+                        .map(|f| ((last_preferred(url), f.at), url))
+                })
                 .min()
                 .map(|(_, url)| url.clone());
             self.reports.prev.insert(now, r.clone());
@@ -1397,7 +1410,7 @@ mod tests {
 
     /// A relay whose connection failed before it was established is never preferred while the
     /// report reached a relay without one, however fast it probes and whether or not it was
-    /// home; with only failing relays reached, the oldest failure is preferred.
+    /// home; with only failing relays reached, the one preferred longest ago is preferred.
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn a_relay_with_a_failed_upgrade_is_passed_over_while_another_was_reached() {
         fn url(i: u16) -> RelayUrl {
@@ -1441,9 +1454,12 @@ mod tests {
             tokio::time::advance(Duration::from_secs(30)).await;
             assert_eq!(preferred(&[(1, 5), (2, 50)]), Some(url(2)));
         }
-        // 2 fails too: 1 failed longer ago, so 1 is tried, then 2 after 1 fails again.
+        // 2 fails too, then 1, no longer home, fails a redial: 1 was home longer ago, so 1 is
+        // tried, then 2 after 1 fails again.
         tokio::time::advance(Duration::from_secs(1)).await;
         failures.record_dial_timeout(&url(2));
+        tokio::time::advance(Duration::from_secs(1)).await;
+        failures.record_dial_timeout(&url(1));
         assert_eq!(preferred(&[(1, 10), (2, 50)]), Some(url(1)));
         tokio::time::advance(Duration::from_secs(1)).await;
         failures.record_dial_timeout(&url(1));
