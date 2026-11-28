@@ -143,8 +143,10 @@ struct ActiveRelayActor {
     // Other actor state.
     /// The relay server for this actor.
     url: RelayUrl,
-    /// Builder which can repeatedly build a relay client.
+    /// Builder which can repeatedly build a relay client, without an auth token.
     relay_client_builder: relay::client::ClientBuilder,
+    /// The endpoint's relay map, read for this relay's current auth token at every dial.
+    relay_map: RelayMap,
     /// Whether or not this is the home relay server.
     ///
     /// The home relay server needs to maintain it's connection to the relay server, even if
@@ -215,7 +217,7 @@ struct RelayConnectionOptions {
     proxy_url: Option<Url>,
     prefer_ipv6: Arc<AtomicBool>,
     tls_config: rustls::ClientConfig,
-    auth_token: Option<String>,
+    relay_map: RelayMap,
 }
 
 /// Possible reasons for a failed relay connection.
@@ -277,6 +279,7 @@ impl ActiveRelayActor {
             metrics,
             my_relay,
         } = opts;
+        let relay_map = connection_opts.relay_map.clone();
         let relay_client_builder = Self::create_relay_builder(url.clone(), connection_opts);
         ActiveRelayActor {
             prio_inbox,
@@ -285,6 +288,7 @@ impl ActiveRelayActor {
             relay_datagrams_send,
             url,
             relay_client_builder,
+            relay_map,
             is_home_relay: false,
             inactive_timeout: Box::pin(time::sleep(RELAY_INACTIVE_CLEANUP_TIME)),
             stop_token,
@@ -304,7 +308,7 @@ impl ActiveRelayActor {
             proxy_url,
             prefer_ipv6,
             tls_config,
-            auth_token,
+            relay_map: _,
         } = opts;
 
         let mut builder = relay::client::ClientBuilder::new(
@@ -317,10 +321,6 @@ impl ActiveRelayActor {
         .address_family_selector(move || prefer_ipv6.load(Ordering::Relaxed));
         if let Some(proxy_url) = proxy_url {
             builder = builder.proxy_url(proxy_url);
-        }
-
-        if let Some(token) = auth_token {
-            builder = builder.auth_token(token);
         }
         builder
     }
@@ -571,7 +571,14 @@ impl ActiveRelayActor {
     /// forever.
     // This is using `impl Future` to return a future without a reference to self.
     fn dial_relay(&self) -> impl Future<Output = Result<Client, DialError>> + use<> {
-        let client_builder = self.relay_client_builder.clone();
+        let mut client_builder = self.relay_client_builder.clone();
+        if let Some(token) = self
+            .relay_map
+            .get(&self.url)
+            .and_then(|config| config.auth_token.clone())
+        {
+            client_builder = client_builder.auth_token(token);
+        }
         async move {
             match time::timeout(CONNECT_TIMEOUT, client_builder.connect()).await {
                 Ok(Ok(client)) => Ok(client),
@@ -1400,11 +1407,6 @@ impl RelayActor {
     fn start_active_relay(&mut self, url: RelayUrl) -> ActiveRelayHandle {
         debug!(?url, "Adding relay connection");
 
-        let auth_token = self
-            .config
-            .relay_map
-            .get(&url)
-            .and_then(|cfg| cfg.auth_token.clone());
         let connection_opts = RelayConnectionOptions {
             secret_key: self.config.secret_key.clone(),
             #[cfg(not(wasm_browser))]
@@ -1412,7 +1414,7 @@ impl RelayActor {
             proxy_url: self.config.proxy_url.clone(),
             prefer_ipv6: self.config.ipv6_reported.clone(),
             tls_config: self.config.tls_config.clone(),
-            auth_token,
+            relay_map: self.config.relay_map.clone(),
         };
 
         // TODO: Replace 64 with PER_CLIENT_SEND_QUEUE_DEPTH once that's unused
@@ -1573,8 +1575,9 @@ mod tests {
 
     use iroh_base::{EndpointId, RelayUrl, SecretKey};
     use iroh_relay::{
-        PingTracker,
+        PingTracker, RelayConfig,
         protos::relay::Datagrams,
+        server::{Access, AccessControl, ClientRequest},
         tls::{CaTlsConfig, default_provider},
     };
     use n0_error::{AnyError as Error, Result, StackResultExt, StdResultExt};
@@ -1648,7 +1651,7 @@ mod tests {
                 tls_config: CaTlsConfig::insecure_skip_verify()
                     .client_config(default_provider())
                     .expect("infallible"),
-                auth_token: None,
+                relay_map: RelayMap::empty(),
             },
             stop_token,
             metrics,
@@ -2153,18 +2156,22 @@ mod tests {
         assert!(res.is_err(), "ping timeout should only happen once");
     }
 
-    /// An [`ActiveRelayActor`] for an undialable relay, with its two inboxes.
-    fn undialable_actor() -> (
-        ActiveRelayActor,
-        mpsc::Sender<ActiveRelayPrioMessage>,
-        mpsc::Sender<ActiveRelayMessage>,
-    ) {
+    /// The ends of an [`ActiveRelayActor`]'s channels that its owner holds; dropping them stops it.
+    struct ActorChannels {
+        prio_inbox: mpsc::Sender<ActiveRelayPrioMessage>,
+        inbox: mpsc::Sender<ActiveRelayMessage>,
+        _send_datagrams: mpsc::Sender<RelaySendItem>,
+        _recv_datagrams: mpsc::Receiver<RelayRecvDatagram>,
+    }
+
+    /// An [`ActiveRelayActor`] for `url` that reads its auth token from `relay_map`.
+    fn test_actor(url: RelayUrl, relay_map: RelayMap) -> (ActiveRelayActor, ActorChannels) {
         let (prio_inbox_tx, prio_inbox_rx) = mpsc::channel(8);
         let (inbox_tx, inbox_rx) = mpsc::channel(16);
-        let (_send_datagram_tx, send_datagram_rx) = mpsc::channel(16);
-        let (recv_datagram_tx, _recv_datagram_rx) = mpsc::channel(16);
+        let (send_datagram_tx, send_datagram_rx) = mpsc::channel(16);
+        let (recv_datagram_tx, recv_datagram_rx) = mpsc::channel(16);
         let opts = ActiveRelayActorOptions {
-            url: "https://relay.invalid".parse().unwrap(),
+            url,
             prio_inbox_: prio_inbox_rx,
             inbox: inbox_rx,
             relay_datagrams_send: send_datagram_rx,
@@ -2177,13 +2184,23 @@ mod tests {
                 tls_config: CaTlsConfig::insecure_skip_verify()
                     .client_config(default_provider())
                     .expect("infallible"),
-                auth_token: None,
+                relay_map,
             },
             stop_token: CancellationToken::new(),
             metrics: Default::default(),
             my_relay: Default::default(),
         };
-        (ActiveRelayActor::new(opts), prio_inbox_tx, inbox_tx)
+        let channels = ActorChannels {
+            prio_inbox: prio_inbox_tx,
+            inbox: inbox_tx,
+            _send_datagrams: send_datagram_tx,
+            _recv_datagrams: recv_datagram_rx,
+        };
+        (ActiveRelayActor::new(opts), channels)
+    }
+
+    fn undialable_actor() -> (ActiveRelayActor, ActorChannels) {
+        test_actor("https://relay.invalid".parse().unwrap(), RelayMap::empty())
     }
 
     #[tokio::test]
@@ -2191,7 +2208,7 @@ mod tests {
     async fn test_prio_inbox_answered_during_backoff() {
         tokio::time::pause();
         let peer = SecretKey::from_bytes(&[2u8; 32]).public();
-        let (mut actor, prio_inbox_tx, _inbox_tx) = undialable_actor();
+        let (mut actor, channels) = undialable_actor();
 
         let backoff = tokio::spawn(async move {
             let keep_running = actor.sleep_backoff(Duration::from_secs(10)).await;
@@ -2203,7 +2220,8 @@ mod tests {
         // serviced the priority inbox, this reply only arrived after the
         // remaining backoff delay (up to 16s).
         let (tx, rx) = oneshot::channel();
-        prio_inbox_tx
+        channels
+            .prio_inbox
             .send(ActiveRelayPrioMessage::HasEndpointRoute(peer, tx))
             .await
             .expect("actor alive");
@@ -2224,11 +2242,12 @@ mod tests {
     #[traced_test]
     async fn check_connection_ends_backoff() {
         tokio::time::pause();
-        let (mut actor, _prio_inbox_tx, inbox_tx) = undialable_actor();
+        let (mut actor, channels) = undialable_actor();
 
         let backoff =
             tokio::spawn(async move { actor.sleep_backoff(Duration::from_secs(10)).await });
-        inbox_tx
+        channels
+            .inbox
             .send(ActiveRelayMessage::CheckConnection {
                 local_ips: Vec::new(),
             })
@@ -2314,6 +2333,53 @@ mod tests {
         )
         .await
         .std_context("no echo 5s after the connection check")??;
+        Ok(())
+    }
+
+    /// Every dial presents the relay's auth token as the relay map holds it then, so a token
+    /// replaced while the actor runs is the one its next connection presents.
+    #[tokio::test]
+    #[traced_test]
+    async fn dial_presents_the_current_auth_token() -> Result {
+        #[derive(Debug)]
+        struct RecordTokens(mpsc::UnboundedSender<Option<String>>);
+
+        impl AccessControl for RecordTokens {
+            async fn on_connect(&self, request: &ClientRequest) -> Access {
+                self.0.send(request.auth_token()).ok();
+                Access::Allow
+            }
+        }
+
+        let (tokens_tx, mut tokens) = mpsc::unbounded_channel();
+        let (_relay_map, relay_url, _server) =
+            test_utils::run_relay_server_with_access(false, Arc::new(RecordTokens(tokens_tx)))
+                .await?;
+        let token = |token: &str| {
+            Arc::new(RelayConfig::new(relay_url.clone(), None).with_auth_token(token))
+        };
+        let relay_map = RelayMap::empty();
+        relay_map.insert(relay_url.clone(), token("first"));
+        let (actor, channels) = test_actor(relay_url.clone(), relay_map.clone());
+        let _actor = AbortOnDropHandle::new(tokio::spawn(actor.run()));
+
+        let mut next_token = async || {
+            tokio::time::timeout(Duration::from_secs(5), tokens.recv())
+                .await
+                .expect("no connection within 5s")
+                .expect("relay gone")
+        };
+        assert_eq!(next_token().await.as_deref(), Some("first"));
+
+        relay_map.insert(relay_url.clone(), token("second"));
+        channels
+            .inbox
+            .send(ActiveRelayMessage::CheckConnection {
+                local_ips: Vec::new(),
+            })
+            .await
+            .std_context("send check connection")?;
+        assert_eq!(next_token().await.as_deref(), Some("second"));
         Ok(())
     }
 
