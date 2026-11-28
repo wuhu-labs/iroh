@@ -2813,6 +2813,26 @@ mod tests {
         (ActiveRelayActor::new(opts), channels)
     }
 
+    /// Interfaces whose every read waits for the IPs the test hands the sender it receives, in
+    /// the order the reads started; a read whose sender is dropped never ends.
+    fn scripted_interfaces() -> (
+        super::Interfaces,
+        mpsc::UnboundedReceiver<oneshot::Sender<Vec<std::net::IpAddr>>>,
+    ) {
+        let (requests_tx, requests_rx) = mpsc::unbounded_channel();
+        let interfaces = super::Interfaces::reading(move || {
+            let (tx, rx) = oneshot::channel();
+            requests_tx.send(tx).ok();
+            Box::pin(async move {
+                match rx.await {
+                    Ok(ips) => ips,
+                    Err(_) => std::future::pending().await,
+                }
+            })
+        });
+        (interfaces, requests_rx)
+    }
+
     fn undialable_actor() -> (ActiveRelayActor, ActorChannels) {
         test_actor("https://relay.invalid".parse().unwrap(), RelayMap::empty())
     }
@@ -3924,6 +3944,170 @@ mod tests {
             "a check on the interfaces the actor read restarted the suspension's dial"
         );
         Ok(())
+    }
+
+    /// A check whose read of the interfaces started before a suspension's dial leaves that dial
+    /// alone, whatever it found: the dial is newer than what it read.
+    #[tokio::test]
+    #[traced_test]
+    async fn a_check_read_before_a_suspensions_dial_leaves_it_alone() -> Result {
+        use std::sync::atomic::Ordering;
+
+        use super::RelayConnectionState;
+
+        let (_relay_map, _relay_url, server) = test_utils::run_relay_server().await?;
+        let target = server.https_addr().expect("configured");
+        let (url, flows, _proxy) = slow_proxy(target, Duration::ZERO, 100).await;
+        let (mut actor, channels) = test_actor(url.clone(), RelayMap::empty());
+        let suspensions = super::Suspensions::default();
+        actor.suspended = suspensions.watch();
+        let (interfaces, mut reads) = scripted_interfaces();
+        actor.interfaces = interfaces.clone();
+        actor
+            .my_relay
+            .set(url.clone(), RelayConnectionState::Connecting);
+        let _actor = AbortOnDropHandle::new(tokio::spawn(actor.run()));
+        let flows_reach = |n: usize, within: Duration| {
+            let flows = flows.clone();
+            tokio::time::timeout(within, async move {
+                while flows.load(Ordering::SeqCst) < n {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+        };
+        let loopback: std::net::IpAddr = std::net::Ipv4Addr::LOCALHOST.into();
+        let other: std::net::IpAddr = std::net::Ipv4Addr::new(10, 99, 0, 2).into();
+
+        flows_reach(1, Duration::from_secs(2))
+            .await
+            .std_context("no first dial")?;
+        let checking = tokio::spawn({
+            let interfaces = interfaces.clone();
+            async move { interfaces.read().await }
+        });
+        let first = reads.recv().await.expect("the check's read");
+        let _answer_the_rest = AbortOnDropHandle::new(tokio::spawn(async move {
+            while let Some(read) = reads.recv().await {
+                read.send(vec![loopback]).ok();
+            }
+        }));
+        suspensions.note();
+        flows_reach(2, Duration::from_secs(2))
+            .await
+            .std_context("the suspension left the dial alone")?;
+        first.send(vec![other]).ok();
+        let sample = checking.await.expect("read");
+        channels
+            .inbox
+            .send(ActiveRelayMessage::CheckConnection { sample })
+            .await
+            .ok();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(
+            flows.load(Ordering::SeqCst),
+            2,
+            "a check read before the suspension's dial restarted it"
+        );
+        Ok(())
+    }
+
+    /// A suspension restarts the dial while a read of the interfaces hangs, and the actor goes
+    /// on answering whether it has a route.
+    #[tokio::test]
+    #[traced_test]
+    async fn a_suspension_restarts_the_dial_while_a_read_of_the_interfaces_hangs() -> Result {
+        use std::sync::atomic::Ordering;
+
+        use super::RelayConnectionState;
+
+        let (_relay_map, _relay_url, server) = test_utils::run_relay_server().await?;
+        let target = server.https_addr().expect("configured");
+        let (url, flows, _proxy) = slow_proxy(target, Duration::ZERO, 100).await;
+        let (mut actor, channels) = test_actor(url.clone(), RelayMap::empty());
+        let suspensions = super::Suspensions::default();
+        actor.suspended = suspensions.watch();
+        let (interfaces, mut reads) = scripted_interfaces();
+        actor.interfaces = interfaces;
+        actor
+            .my_relay
+            .set(url.clone(), RelayConnectionState::Connecting);
+        let _actor = AbortOnDropHandle::new(tokio::spawn(actor.run()));
+        let _hang = AbortOnDropHandle::new(tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Some(read) = reads.recv().await {
+                held.push(read);
+            }
+        }));
+        let flows_reach = |n: usize, within: Duration| {
+            let flows = flows.clone();
+            tokio::time::timeout(within, async move {
+                while flows.load(Ordering::SeqCst) < n {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+        };
+
+        flows_reach(1, Duration::from_secs(2))
+            .await
+            .std_context("no first dial")?;
+        suspensions.note();
+        flows_reach(2, Duration::from_secs(1))
+            .await
+            .std_context("the suspension left the dial alone")?;
+        let (tx, rx) = oneshot::channel();
+        channels
+            .prio_inbox
+            .send(ActiveRelayPrioMessage::HasEndpointRoute(
+                SecretKey::from_bytes(&[2u8; 32]).public(),
+                tx,
+            ))
+            .await
+            .expect("actor alive");
+        let reply = tokio::time::timeout(Duration::from_secs(1), rx)
+            .await
+            .std_context("no route answer within 1s")?
+            .expect("sender dropped");
+        assert!(!reply, "a dialing relay has no endpoint routes");
+        Ok(())
+    }
+
+    /// A suspension ends a backoff while a read of the interfaces hangs.
+    #[tokio::test]
+    #[traced_test]
+    async fn a_suspension_ends_a_backoff_while_a_read_of_the_interfaces_hangs() {
+        tokio::time::pause();
+        let (mut actor, _channels) = undialable_actor();
+        let suspensions = super::Suspensions::default();
+        actor.suspended = suspensions.watch();
+        let (interfaces, mut reads) = scripted_interfaces();
+        actor.interfaces = interfaces;
+        let hang = async move {
+            let mut held = Vec::new();
+            while let Some(read) = reads.recv().await {
+                held.push(read);
+            }
+        };
+        let note = async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            suspensions.note();
+        };
+        let started = tokio::time::Instant::now();
+        let backoff = async {
+            tokio::time::timeout(
+                Duration::from_secs(1),
+                actor.sleep_backoff(Duration::from_secs(10)),
+            )
+            .await
+        };
+        let ended = tokio::select! {
+            (ended, ()) = async { tokio::join!(backoff, note) } => ended,
+            () = hang => unreachable!("the reads never end"),
+        };
+        assert!(
+            ended == Ok(true),
+            "the suspension left the backoff to run for {:?}",
+            started.elapsed()
+        );
     }
 
     /// Without any check, a write blocked on a relay socket gone silent ends the connection at
