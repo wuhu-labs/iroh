@@ -526,6 +526,13 @@ impl NetworkChangeSender {
         }
     }
 
+    /// Asks the relay actor of `url`, if there is one, to end a backoff after failed connections.
+    pub(crate) fn retry_relay(&self, url: &RelayUrl) {
+        for relay in &self.relay {
+            relay.retry(url);
+        }
+    }
+
     /// Rebinds underlying connections, if necessary.
     pub(crate) fn rebind(&self) -> std::io::Result<()> {
         let mut res = Ok(());

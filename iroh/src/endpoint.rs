@@ -1709,6 +1709,23 @@ impl Endpoint {
         self.inner.network_change(true).await;
     }
 
+    /// Asks the endpoint to dial `relay` now if its connections to it failed and it is waiting
+    /// out a backoff, as before dialing a peer through it.
+    ///
+    /// Only that relay's connection is touched: no other relay's dial or connection, and no
+    /// network change. One retry per failure episode ends a backoff, until a connection to the
+    /// relay is established; later ones leave the backoff to run, so repeated calls do not
+    /// defeat it. Nothing happens if the endpoint has no connection to `relay` in progress, or
+    /// it is dialing or connected.
+    ///
+    /// If the endpoint is closed, this method ignores the request.
+    pub async fn retry_relay(&self, relay: &RelayUrl) {
+        if self.is_closed() {
+            return;
+        }
+        self.inner.retry_relay(relay.clone()).await;
+    }
+
     // # Methods to update internal state.
 
     /// Sets the initial user-defined data to be published in Address Lookups for this endpoint.

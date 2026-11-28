@@ -195,12 +195,34 @@ struct ActiveRelayActor {
 struct DialChecks {
     /// When the last check that acted ran, and the interfaces it found, sorted.
     acted: Option<(SystemTime, Vec<IpAddr>)>,
+    /// Whether an [`ActiveRelayMessage::Retry`] ended a backoff since a connection was
+    /// established.
+    retried: bool,
+}
+
+/// What a message to a disconnected actor asks of its dial or backoff.
+#[derive(Debug)]
+enum Nudge {
+    /// A connection check, which found `local_ips`; `suspended` if a suspension was noted since
+    /// the last.
+    Check {
+        local_ips: Vec<IpAddr>,
+        suspended: bool,
+    },
+    /// End the backoff.
+    Retry,
 }
 
 impl DialChecks {
-    /// A connection to the relay was established: the next check acts.
+    /// A connection to the relay was established: the next check acts, and the next retry.
     fn established(&mut self) {
         self.acted = None;
+        self.retried = false;
+    }
+
+    /// Whether a retry ends the backoff: the first since a connection was established.
+    fn retry(&mut self) -> bool {
+        !std::mem::replace(&mut self.retried, true)
     }
 
     /// Whether a check at `now` that found `local_ips` makes the actor dial at once, restarting
@@ -260,6 +282,10 @@ enum ActiveRelayMessage {
     /// device was suspended: a dial in flight is restarted, a backoff ended, whatever the checks
     /// before.
     CheckConnection { local_ips: Vec<IpAddr> },
+    /// Dial now if the actor is waiting out a backoff after failed connections, as when the
+    /// caller is about to use this relay: once until a connection is established, so a stream
+    /// of retries does not defeat the backoff. Nothing while dialing or connected.
+    Retry,
     /// Sets this relay as the home relay, or not.
     SetHomeRelay(bool),
     #[cfg(test)]
@@ -509,15 +535,20 @@ impl ActiveRelayActor {
                         debug!("Inbox closed, shutdown.");
                         return false;
                     };
-                    if let Some((local_ips, after_suspension)) =
-                        self.handle_msg_while_disconnected(msg)
-                    {
-                        let forced = after_suspension || self.dial_token != self.current_token();
-                        if self.dial_checks.acts(SystemTime::now(), local_ips, forced) {
-                            debug!("Network changed, ending backoff.");
+                    match self.handle_msg_while_disconnected(msg) {
+                        Some(Nudge::Check { local_ips, suspended }) => {
+                            let forced = suspended || self.dial_token != self.current_token();
+                            if self.dial_checks.acts(SystemTime::now(), local_ips, forced) {
+                                debug!("Network changed, ending backoff.");
+                                return true;
+                            }
+                            debug!("Same network as a recent check that ended a wait, backing off.");
+                        }
+                        Some(Nudge::Retry) => {
+                            debug!("Retry asked for, ending backoff.");
                             return true;
                         }
-                        debug!("Same network as a recent check that ended a wait, backing off.");
+                        None => {}
                     }
                 }
                 _ = &mut self.inactive_timeout, if !self.is_home_relay => {
@@ -535,16 +566,25 @@ impl ActiveRelayActor {
     /// so a dial in flight may be stuck on a dead socket and a backoff delay is stale; the caller
     /// starts a new dial at once instead of waiting out [`CONNECT_TIMEOUT`] or the delay, unless
     /// [`DialChecks::acts`] says a recent check did so already.
-    fn handle_msg_while_disconnected(
-        &mut self,
-        msg: ActiveRelayMessage,
-    ) -> Option<(Vec<IpAddr>, bool)> {
+    ///
+    /// A [`ActiveRelayMessage::Retry`] returns [`Nudge::Retry`] once since a connection was
+    /// last established, and nothing after.
+    fn handle_msg_while_disconnected(&mut self, msg: ActiveRelayMessage) -> Option<Nudge> {
         match msg {
             ActiveRelayMessage::SetHomeRelay(is_home) => {
                 self.set_home_relay(is_home);
             }
             ActiveRelayMessage::CheckConnection { local_ips } => {
-                return Some((local_ips, self.take_suspension()));
+                return Some(Nudge::Check {
+                    local_ips,
+                    suspended: self.take_suspension(),
+                });
+            }
+            ActiveRelayMessage::Retry => {
+                if self.dial_checks.retry() {
+                    return Some(Nudge::Retry);
+                }
+                debug!("Retried once already since the last connection, backing off.");
             }
             #[cfg(test)]
             ActiveRelayMessage::GetLocalAddr(sender) => {
@@ -665,10 +705,11 @@ impl ActiveRelayActor {
                         debug!("Inbox closed, shutdown.");
                         break None;
                     };
-                    if let Some((local_ips, after_suspension)) =
+                    // A retry leaves a dial in flight alone.
+                    if let Some(Nudge::Check { local_ips, suspended }) =
                         self.handle_msg_while_disconnected(msg)
                     {
-                        let forced = after_suspension || self.dial_token != self.current_token();
+                        let forced = suspended || self.dial_token != self.current_token();
                         if self.dial_checks.acts(SystemTime::now(), local_ips, forced) {
                             debug!("Network changed, restarting dial.");
                             dialing_fut.set(self.dial_relay());
@@ -990,6 +1031,8 @@ impl ActiveRelayActor {
         local_addr: Option<SocketAddr>,
     ) -> Result<(), RunError> {
         match msg {
+            // A retry is for a relay that failed: this one is connected.
+            ActiveRelayMessage::Retry => {}
             ActiveRelayMessage::SetHomeRelay(is_home) => {
                 self.set_home_relay(is_home);
                 // We are connected, so if we just became the home relay, publish `Connected`
@@ -1166,6 +1209,9 @@ pub(super) enum RelayActorMessage {
     /// Sent after a major network change to detect broken connections faster
     /// using RTT-based timeouts instead of the default 5s ping timeout.
     CheckConnectionAfterNetworkChange,
+    /// Ask the actor of this relay, if there is one, to dial now if it is backing off, without
+    /// touching any other relay: [`ActiveRelayMessage::Retry`].
+    Retry(RelayUrl),
 }
 
 #[derive(Debug, Clone)]
@@ -1546,6 +1592,11 @@ impl RelayActor {
             }
             RelayActorMessage::CheckConnectionAfterNetworkChange => {
                 self.send_check_connection().await;
+            }
+            RelayActorMessage::Retry(url) => {
+                if let Some(handle) = self.active_relays.get(&url) {
+                    handle.inbox_addr.send(ActiveRelayMessage::Retry).await.ok();
+                }
             }
         }
     }
@@ -2835,6 +2886,36 @@ mod tests {
             "a connection without a pong cleared the record"
         );
         Ok(())
+    }
+
+    /// A retry ends one backoff per failure episode: a second one, with no connection established
+    /// in between, leaves the backoff to run.
+    #[tokio::test]
+    #[traced_test]
+    async fn a_retry_ends_one_backoff_until_a_connection_is_established() {
+        tokio::time::pause();
+        let (mut actor, channels) = undialable_actor();
+        let retry = || async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            channels.inbox.send(ActiveRelayMessage::Retry).await.ok();
+        };
+
+        let started = tokio::time::Instant::now();
+        let (keep, ()) = tokio::join!(actor.sleep_backoff(Duration::from_secs(10)), retry());
+        assert!(keep && started.elapsed() < Duration::from_secs(1), "the first retry");
+
+        let started = tokio::time::Instant::now();
+        let (keep, ()) = tokio::join!(actor.sleep_backoff(Duration::from_secs(5)), retry());
+        assert!(
+            keep && started.elapsed() >= Duration::from_secs(5),
+            "a second retry ended a backoff after {:?}",
+            started.elapsed()
+        );
+
+        actor.dial_checks.established();
+        let started = tokio::time::Instant::now();
+        let (keep, ()) = tokio::join!(actor.sleep_backoff(Duration::from_secs(10)), retry());
+        assert!(keep && started.elapsed() < Duration::from_secs(1), "after a connection");
     }
 
     /// Once a check ended a backoff, later checks on the same interfaces leave the next backoff

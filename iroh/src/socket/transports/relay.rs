@@ -282,6 +282,11 @@ impl RelayNetworkChangeSender {
         self.send_relay_actor(RelayActorMessage::CheckConnectionAfterNetworkChange);
     }
 
+    /// Asks the actor of `url`, if there is one, to end a backoff after failed connections.
+    pub(super) fn retry(&self, url: &RelayUrl) {
+        self.send_relay_actor(RelayActorMessage::Retry(url.clone()));
+    }
+
     pub(super) fn rebind(&self) -> io::Result<()> {
         self.send_relay_actor(RelayActorMessage::MaybeCloseRelaysOnRebind);
 
@@ -672,5 +677,78 @@ mod tests {
         flows_reach(3, Duration::from_secs(3))
             .await
             .expect("the dropped suspension left the check-started dial alone");
+    }
+
+    /// A retry of a relay that fails reaches its actor only: it dials the failing relay once,
+    /// out of its backoff, and leaves another relay's dial in flight alone; a second retry in
+    /// the same failure episode leaves the backoff to run.
+    #[tokio::test]
+    #[n0_tracing_test::traced_test]
+    async fn a_retry_of_a_failing_relay_dials_it_once_and_leaves_another_relays_dial_alone() {
+        /// A relay that accepts each flow and closes it at once, or holds it unanswered.
+        async fn relay(hold: bool) -> (RelayUrl, Arc<AtomicUsize>, AbortOnDropHandle<()>) {
+            let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+                .await
+                .expect("bind");
+            let url = format!("http://{}", listener.local_addr().unwrap())
+                .parse()
+                .unwrap();
+            let flows = Arc::new(AtomicUsize::new(0));
+            let counter = flows.clone();
+            let task = task::spawn(async move {
+                let mut held = Vec::new();
+                while let Ok((flow, _)) = listener.accept().await {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    if hold {
+                        held.push(flow);
+                    }
+                }
+            });
+            (url, flows, AbortOnDropHandle::new(task))
+        }
+        let (url_a, flows_a, _a) = relay(false).await;
+        let (url_b, flows_b, _b) = relay(true).await;
+
+        let (transport, _recv) = test_relay_transport();
+        let network_changes = transport.create_network_change_sender();
+        for url in [&url_a, &url_b] {
+            transport
+                .relay_datagram_send_channel
+                .send(RelaySendItem {
+                    remote_endpoint: SecretKey::from_bytes(&[8u8; 32]).public(),
+                    url: url.clone(),
+                    datagrams: Datagrams::from(&b"hello"[..]),
+                })
+                .await
+                .expect("relay actor alive");
+        }
+        // A fails until its backoff grows past a second.
+        let quiet = tokio::time::timeout(Duration::from_secs(6), async {
+            loop {
+                let before = flows_a.load(Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(1200)).await;
+                if before > 0 && flows_a.load(Ordering::SeqCst) == before {
+                    return before;
+                }
+            }
+        });
+        let failed = quiet.await.expect("A's backoff never grew past a second");
+        assert_eq!(flows_b.load(Ordering::SeqCst), 1, "B dials once, unanswered");
+
+        network_changes.retry(&url_a);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(flows_a.load(Ordering::SeqCst), failed + 1, "the retry dialed A once");
+        network_changes.retry(&url_a);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(
+            flows_a.load(Ordering::SeqCst),
+            failed + 1,
+            "a second retry in the same episode dialed A"
+        );
+        assert_eq!(
+            flows_b.load(Ordering::SeqCst),
+            1,
+            "a retry of A restarted B's dial"
+        );
     }
 }

@@ -1326,6 +1326,15 @@ impl EndpointInner {
             .ok();
     }
 
+    /// Asks the relay actor of `url`, if there is one, to end a backoff after failed
+    /// connections.
+    pub(crate) async fn retry_relay(&self, url: RelayUrl) {
+        self.actor_sender
+            .send(ActorMessage::RetryRelay(url))
+            .await
+            .ok();
+    }
+
     #[cfg(all(test, with_crypto_provider))]
     pub(crate) async fn force_network_change(&self, is_major: bool) {
         self.actor_sender
@@ -1413,6 +1422,7 @@ enum ActorMessage {
     NetworkChange {
         after_suspension: bool,
     },
+    RetryRelay(RelayUrl),
     RelayMapChange,
     #[debug("ResolveRemote(..)")]
     ResolveRemote(
@@ -1845,6 +1855,9 @@ impl Actor {
                 self.transports_network_change
                     .check_relay_connection(after_suspension);
                 self.network_monitor.network_change().await.ok();
+            }
+            ActorMessage::RetryRelay(url) => {
+                self.transports_network_change.retry_relay(&url);
             }
             ActorMessage::RelayMapChange => {
                 self.handle_relay_map_change();
