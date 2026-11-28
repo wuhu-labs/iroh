@@ -23,6 +23,7 @@ mod actor;
 
 pub(crate) use self::actor::{
     Config as RelayActorConfig, HomeRelayWatch, RelayConnectionFailure, RelayConnectionState,
+    RelayUpgradeFailures,
 };
 use self::actor::{RelayActor, RelayActorMessage, RelayRecvDatagram, RelaySendItem};
 
@@ -440,6 +441,7 @@ mod tests {
     fn test_relay_transport() -> (RelayTransport, mpsc::Sender<RelayRecvDatagram>) {
         let config = RelayActorConfig {
             my_relay: HomeRelayWatch::default(),
+            upgrade_failures: Default::default(),
             secret_key: SecretKey::from_bytes(&[7u8; 32]),
             dns_resolver: DnsResolver::new(),
             proxy_url: None,

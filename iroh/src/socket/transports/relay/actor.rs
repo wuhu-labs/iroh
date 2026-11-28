@@ -167,6 +167,8 @@ struct ActiveRelayActor {
     stop_token: CancellationToken,
     metrics: Arc<SocketMetrics>,
     my_relay: HomeRelayWatch,
+    /// Where this relay's failed connections are recorded, until one is established.
+    upgrade_failures: RelayUpgradeFailures,
     /// Which check, if any, started the dial in flight.
     dial_checks: DialChecks,
 }
@@ -258,6 +260,7 @@ struct ActiveRelayActorOptions {
     stop_token: CancellationToken,
     metrics: Arc<SocketMetrics>,
     my_relay: HomeRelayWatch,
+    upgrade_failures: RelayUpgradeFailures,
 }
 
 /// Configuration needed to create a connection to a relay server.
@@ -332,6 +335,7 @@ impl ActiveRelayActor {
             stop_token,
             metrics,
             my_relay,
+            upgrade_failures,
         } = opts;
         let relay_map = connection_opts.relay_map.clone();
         let relay_client_builder = Self::create_relay_builder(url.clone(), connection_opts);
@@ -348,6 +352,7 @@ impl ActiveRelayActor {
             stop_token,
             metrics,
             my_relay,
+            upgrade_failures,
             dial_checks: DialChecks::default(),
         }
     }
@@ -392,7 +397,15 @@ impl ActiveRelayActor {
             self.dial_checks.dial_started();
             let was_established = matches!(err, RelayConnectionError::Established { .. });
             let failed_check = matches!(err, RelayConnectionError::Check { .. });
-            let last_failure = Some(Arc::new(RelayConnectionFailure::new(err)));
+            let failed_upgrade = matches!(
+                err,
+                RelayConnectionError::Dial { .. } | RelayConnectionError::Handshake { .. }
+            );
+            let failure = Arc::new(RelayConnectionFailure::new(err));
+            if failed_upgrade {
+                self.upgrade_failures.record(&self.url, failure.clone());
+            }
+            let last_failure = Some(failure);
             self.my_relay.set_status(
                 &self.url,
                 RelayConnectionState::Disconnected { last_failure },
@@ -866,6 +879,9 @@ impl ActiveRelayActor {
                     }
                 }
                 state.ping_tracker.pong_received(data);
+                if !state.established {
+                    self.upgrade_failures.clear(&self.url);
+                }
                 state.established = true;
                 state.checked = false;
             }
@@ -1113,6 +1129,8 @@ pub(super) struct RelayActor {
 #[derive(Debug, Clone)]
 pub(crate) struct Config {
     pub my_relay: HomeRelayWatch,
+    /// Relays whose connection failed before it was established, shared with net_report.
+    pub upgrade_failures: RelayUpgradeFailures,
     pub secret_key: SecretKey,
     #[cfg(not(wasm_browser))]
     pub dns_resolver: DnsResolver,
@@ -1287,6 +1305,93 @@ impl HomeRelayWatch {
     }
 
     pub(crate) fn watch(&self) -> n0_watcher::Direct<Option<RelayStatus>> {
+        self.inner.watch()
+    }
+}
+
+/// The relays whose latest connection failed before it was established (a failed dial or
+/// relay handshake), each with that failure and when it happened.
+///
+/// Each [`ActiveRelayActor`] records its relay's failure and clears it once a connection is
+/// established (its first pong). A lost established connection, or a failed connection check,
+/// is not recorded. net_report reads this to pass over a failing relay while another relay is
+/// eligible, so a relay that answers probes but refuses connections does not stay home.
+#[derive(Debug, Clone)]
+pub(crate) struct RelayUpgradeFailures {
+    inner: Watchable<BTreeMap<RelayUrl, UpgradeFailure>>,
+    /// Serializes the read-modify-write of `inner` between actors.
+    lock: Arc<std::sync::Mutex<()>>,
+}
+
+/// One relay's latest failed connection, see [`RelayUpgradeFailures`].
+#[derive(Debug, Clone)]
+pub(crate) struct UpgradeFailure {
+    pub(crate) failure: Arc<RelayConnectionFailure>,
+    pub(crate) at: Instant,
+}
+
+impl PartialEq for UpgradeFailure {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.failure, &other.failure) && self.at == other.at
+    }
+}
+
+impl Eq for UpgradeFailure {}
+
+impl Default for RelayUpgradeFailures {
+    fn default() -> Self {
+        Self {
+            inner: Watchable::new(BTreeMap::new()),
+            lock: Default::default(),
+        }
+    }
+}
+
+impl RelayUpgradeFailures {
+    pub(crate) fn record(&self, url: &RelayUrl, failure: Arc<RelayConnectionFailure>) {
+        let _guard = self.lock.lock().expect("poisoned");
+        let mut failures = self.inner.get();
+        failures.insert(
+            url.clone(),
+            UpgradeFailure {
+                failure,
+                at: Instant::now(),
+            },
+        );
+        let _ = self.inner.set(failures);
+    }
+
+    fn clear(&self, url: &RelayUrl) {
+        let _guard = self.lock.lock().expect("poisoned");
+        let mut failures = self.inner.get();
+        if failures.remove(url).is_some() {
+            let _ = self.inner.set(failures);
+        }
+    }
+
+    pub(crate) fn get(&self) -> BTreeMap<RelayUrl, UpgradeFailure> {
+        self.inner.get()
+    }
+
+    /// Records a dial timeout for `url`, as its actor would.
+    #[cfg(test)]
+    pub(crate) fn record_dial_timeout(&self, url: &RelayUrl) {
+        let error = e!(
+            RelayConnectionError::Dial,
+            e!(DialError::Timeout {
+                timeout: CONNECT_TIMEOUT
+            })
+        );
+        self.record(url, Arc::new(RelayConnectionFailure::new(error)));
+    }
+
+    /// Clears `url`, as its actor does once a connection is established.
+    #[cfg(test)]
+    pub(crate) fn clear_for_test(&self, url: &RelayUrl) {
+        self.clear(url);
+    }
+
+    pub(crate) fn watch(&self) -> n0_watcher::Direct<BTreeMap<RelayUrl, UpgradeFailure>> {
         self.inner.watch()
     }
 }
@@ -1545,6 +1650,7 @@ impl RelayActor {
             stop_token: self.cancel_token.child_token(),
             metrics: self.config.metrics.clone(),
             my_relay: self.config.my_relay.clone(),
+            upgrade_failures: self.config.upgrade_failures.clone(),
         };
         let actor = ActiveRelayActor::new(opts);
         self.active_relay_tasks.spawn(
@@ -1714,6 +1820,7 @@ mod tests {
         let (relay_datagram_recv_queue, _recv_rx) = mpsc::channel(1);
         let config = Config {
             my_relay: Default::default(),
+            upgrade_failures: Default::default(),
             secret_key: SecretKey::from_bytes(&[0u8; 32]),
             dns_resolver: DnsResolver::new(),
             proxy_url: None,
@@ -1769,6 +1876,7 @@ mod tests {
             stop_token,
             metrics,
             my_relay: Default::default(),
+            upgrade_failures: Default::default(),
         };
         let task = tokio::spawn(ActiveRelayActor::new(opts).run().instrument(span));
         AbortOnDropHandle::new(task)
@@ -1881,6 +1989,7 @@ mod tests {
         let (datagram_recv_tx, datagram_recv_rx) = mpsc::channel(16);
         let config = Config {
             my_relay: Default::default(),
+            upgrade_failures: Default::default(),
             secret_key: SecretKey::from_bytes(&[1u8; 32]),
             dns_resolver: DnsResolver::new(),
             proxy_url: None,
@@ -2361,6 +2470,7 @@ mod tests {
             stop_token: CancellationToken::new(),
             metrics: Default::default(),
             my_relay: Default::default(),
+            upgrade_failures: Default::default(),
         };
         let channels = ActorChannels {
             prio_inbox: prio_inbox_tx,
@@ -2718,6 +2828,81 @@ mod tests {
         .await
         .std_context("no redial within 3s of the check: the deadline waited out the backoff")?;
         info!("redialled {:?} after the check", started.elapsed());
+        Ok(())
+    }
+
+    /// A relay's failed dial is recorded until a connection to it is established: a connection
+    /// whose pings go unanswered leaves the record, the first pong clears it.
+    #[tokio::test]
+    #[traced_test]
+    async fn a_failed_dial_is_recorded_until_a_connection_to_the_relay_is_established() -> Result {
+        use super::RelayConnectionState;
+
+        let (relay_url, _server) = run_plain_relay_server().await?;
+        let target = relay_url
+            .port()
+            .map(|port| std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port)))
+            .unwrap();
+        let failures = super::RelayUpgradeFailures::default();
+        let wait = |what: &'static str, done: Box<dyn Fn() -> bool>| async move {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !done() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .std_context(what)
+        };
+
+        // Through a proxy that refuses the first flow and drops every pong after it.
+        let (proxied, _flows, _proxy) = pong_dropping_proxy(target, 1).await;
+        let (mut actor, channels) = test_actor(proxied.clone(), RelayMap::empty());
+        actor.upgrade_failures = failures.clone();
+        let home = actor.my_relay.clone();
+        home.set(proxied.clone(), RelayConnectionState::Connecting);
+        let _proxied_actor = AbortOnDropHandle::new(tokio::spawn(actor.run()));
+        let recorded = {
+            let (failures, proxied) = (failures.clone(), proxied.clone());
+            move || failures.get().contains_key(&proxied)
+        };
+        wait(
+            "the refused dial was not recorded",
+            Box::new(recorded.clone()),
+        )
+        .await?;
+        channels
+            .inbox
+            .send(ActiveRelayMessage::CheckConnection {
+                local_ips: Vec::new(),
+            })
+            .await
+            .std_context("send check connection")?;
+        let connected = {
+            let home = home.clone();
+            move || home.get().is_some_and(|status| status.is_connected())
+        };
+        wait("no connection after the refused flow", Box::new(connected)).await?;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(recorded(), "a connection without a pong cleared the record");
+
+        // Straight to the relay, with a failure recorded earlier: the first pong clears it.
+        failures.record_dial_timeout(&relay_url);
+        let (mut actor, _channels) = test_actor(relay_url.clone(), RelayMap::empty());
+        actor.upgrade_failures = failures.clone();
+        actor
+            .my_relay
+            .set(relay_url.clone(), RelayConnectionState::Connecting);
+        let _actor = AbortOnDropHandle::new(tokio::spawn(actor.run()));
+        let cleared = {
+            let (failures, relay_url) = (failures.clone(), relay_url.clone());
+            move || !failures.get().contains_key(&relay_url)
+        };
+        wait(
+            "the established connection left its record",
+            Box::new(cleared),
+        )
+        .await?;
+        assert!(recorded(), "another relay's record was cleared");
         Ok(())
     }
 

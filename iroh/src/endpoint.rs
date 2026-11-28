@@ -1407,6 +1407,24 @@ impl Endpoint {
         self.inner.home_relay_status()
     }
 
+    /// Returns a [`Watcher`] for the relays whose latest connection failed before it was
+    /// established.
+    ///
+    /// A relay is listed from a failed dial or relay handshake until a connection to it is
+    /// established (its first pong); a probe answered by the relay does not clear it. A lost
+    /// established connection is not listed. Each entry's [`RelayStatus::last_error`] is that
+    /// failure, and [`RelayStatus::is_connected`] is `false`.
+    ///
+    /// The home relay is chosen among the relays that are not listed whenever the latest
+    /// net report reached one of those; when it reached only listed relays, the one whose
+    /// failure is oldest is chosen, so a new report moves on to the next.
+    ///
+    /// The returned watcher only becomes disconnected once the last clone of
+    /// the [`Endpoint`] is dropped.
+    pub fn relay_upgrade_failures(&self) -> impl Watcher<Value = Vec<RelayStatus>> + use<> {
+        self.inner.relay_upgrade_failures()
+    }
+
     /// Returns a [`Watcher`] for any net report runs from this [`Endpoint`].
     ///
     /// <div class="warning">

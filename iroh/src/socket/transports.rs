@@ -37,6 +37,7 @@ pub(crate) use self::ip::Config as IpConfig;
 use self::ip::{IpNetworkChangeSender, IpTransports, IpTransportsSender};
 pub(crate) use self::relay::{
     HomeRelayWatch, RelayActorConfig, RelayConnectionFailure, RelayConnectionState, RelayTransport,
+    RelayUpgradeFailures,
 };
 
 /// How many times all transports may error on `poll_recv` before we give up.

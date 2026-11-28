@@ -54,6 +54,7 @@ pub(crate) use self::{
     options::Options,
     reportgen::{IfStateDetails, QuicConfig},
 };
+use crate::socket::transports::RelayUpgradeFailures;
 
 mod defaults;
 mod metrics;
@@ -140,6 +141,8 @@ pub(crate) struct Client {
     metrics: Arc<Metrics>,
     probes: BTreeSet<Probe>,
     relay_map: RelayMap,
+    /// Relays whose latest connection failed before it was established, passed over as home.
+    upgrade_failures: RelayUpgradeFailures,
     #[cfg(not(wasm_browser))]
     qad_conns: QadConns,
     #[cfg(not(wasm_browser))]
@@ -258,6 +261,7 @@ impl Client {
     pub(crate) fn new(
         #[cfg(not(wasm_browser))] dns_resolver: DnsResolver,
         relay_map: RelayMap,
+        upgrade_failures: RelayUpgradeFailures,
         opts: Options,
         metrics: Arc<Metrics>,
     ) -> Self {
@@ -282,6 +286,7 @@ impl Client {
             reports: Reports::default(),
             probes,
             relay_map,
+            upgrade_failures,
             #[cfg(not(wasm_browser))]
             qad_conns: QadConns::default(),
             #[cfg(not(wasm_browser))]
@@ -788,12 +793,41 @@ impl Client {
             self.reports.prev.remove(&t);
         }
 
+        // A relay whose latest connection failed before it was established is passed over
+        // while the report reached another relay. If it reached only such relays, the one
+        // whose failure is oldest is preferred, so each new report moves on to the next.
+        let failures = self.upgrade_failures.get();
+        let reached_a_healthy_relay = r
+            .relay_latency
+            .iter()
+            .any(|(_, url, _)| !failures.contains_key(url));
+        if !reached_a_healthy_relay {
+            r.preferred_relay = r
+                .relay_latency
+                .iter()
+                .filter_map(|(_, url, _)| failures.get(url).map(|f| (f.at, url)))
+                .min()
+                .map(|(_, url)| url.clone());
+            self.reports.prev.insert(now, r.clone());
+            self.reports.last = Some(r.clone());
+            return;
+        }
+        if prev_relay
+            .as_ref()
+            .is_some_and(|url| failures.contains_key(url))
+        {
+            prev_relay = None;
+        }
+
         // Then, pick which currently-alive relay server from the
         // current report has the best latency over the past MAX_AGE.
         let mut best_any = Duration::default();
         let mut old_relay_cur_latency = Duration::default();
         {
             for (_, url, duration) in r.relay_latency.iter() {
+                if failures.contains_key(url) {
+                    continue;
+                }
                 if Some(url) == prev_relay.as_ref() {
                     old_relay_cur_latency = duration;
                 }
@@ -1132,6 +1166,7 @@ mod tests {
         let mut client = Client::new(
             resolver.clone(),
             relay_map.clone(),
+            Default::default(),
             opts.clone(),
             Default::default(),
         );
@@ -1336,7 +1371,13 @@ mod tests {
             println!("test: {}", tt.name);
             let relay_map = RelayMap::empty();
             let opts = Options::new(tls_config.clone());
-            let mut client = Client::new(resolver.clone(), relay_map, opts, Default::default());
+            let mut client = Client::new(
+                resolver.clone(),
+                relay_map,
+                Default::default(),
+                opts,
+                Default::default(),
+            );
             for s in &mut tt.steps {
                 // trigger the timer
                 tokio::time::advance(Duration::from_secs(s.after)).await;
@@ -1352,5 +1393,68 @@ mod tests {
         }
 
         Ok(())
+    }
+
+    /// A relay whose connection failed before it was established is never preferred while the
+    /// report reached a relay without one, however fast it probes and whether or not it was
+    /// home; with only failing relays reached, the oldest failure is preferred.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_relay_with_a_failed_upgrade_is_passed_over_while_another_was_reached() {
+        fn url(i: u16) -> RelayUrl {
+            format!("http://{i}.com").parse().unwrap()
+        }
+        fn report(latencies: &[(u16, u64)]) -> Report {
+            let mut report = Report::default();
+            for (i, ms) in latencies {
+                report.relay_latency.update_relay(
+                    url(*i),
+                    Duration::from_millis(*ms),
+                    Probe::Https,
+                );
+            }
+            report
+        }
+        let tls_config = CaTlsConfig::insecure_skip_verify()
+            .client_config(default_provider())
+            .expect("infallible");
+        let failures = RelayUpgradeFailures::default();
+        let mut client = Client::new(
+            DnsResolver::new(),
+            RelayMap::empty(),
+            failures.clone(),
+            Options::new(tls_config),
+            Default::default(),
+        );
+        let mut preferred = |latencies: &[(u16, u64)]| {
+            let mut r = report(latencies);
+            client.add_report_history_and_set_preferred_relay(&mut r);
+            r.preferred_relay
+        };
+
+        // 1 is home.
+        assert_eq!(preferred(&[(1, 10), (2, 50)]), Some(url(1)));
+        // 1 fails its dial: 2 is preferred, though the old home is far faster.
+        failures.record_dial_timeout(&url(1));
+        assert_eq!(preferred(&[(1, 10), (2, 50)]), Some(url(2)));
+        // Later reports with 1 still answering probes keep 2.
+        for _ in 0..3 {
+            tokio::time::advance(Duration::from_secs(30)).await;
+            assert_eq!(preferred(&[(1, 5), (2, 50)]), Some(url(2)));
+        }
+        // 2 fails too: 1 failed longer ago, so 1 is tried, then 2 after 1 fails again.
+        tokio::time::advance(Duration::from_secs(1)).await;
+        failures.record_dial_timeout(&url(2));
+        assert_eq!(preferred(&[(1, 10), (2, 50)]), Some(url(1)));
+        tokio::time::advance(Duration::from_secs(1)).await;
+        failures.record_dial_timeout(&url(1));
+        assert_eq!(preferred(&[(1, 10), (2, 50)]), Some(url(2)));
+        // A report reaching neither keeps no preference of its own.
+        assert_eq!(preferred(&[]), None);
+        // 1 connects: it is eligible again and, faster, preferred over the failing 2.
+        failures.clear_for_test(&url(1));
+        assert_eq!(preferred(&[(1, 10), (2, 50)]), Some(url(1)));
+        // A failing relay outside the report changes nothing.
+        failures.record_dial_timeout(&url(3));
+        assert_eq!(preferred(&[(1, 10), (2, 50)]), Some(url(1)));
     }
 }

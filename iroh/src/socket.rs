@@ -78,7 +78,9 @@ use crate::{
     socket::{
         concurrent_read_map::ReadOnlyMap,
         remote_map::{MappedAddrs, PathSelector, PathStateReceiver, RemoteInfo},
-        transports::{HomeRelayWatch, HomeRelayWatcher},
+        transports::{
+            HomeRelayWatch, HomeRelayWatcher, RelayConnectionState, RelayUpgradeFailures,
+        },
     },
     tls::{
         self,
@@ -359,6 +361,8 @@ pub(crate) struct Socket {
     /// Local addresses
     local_addrs_watch: LocalAddrsWatch,
     home_relay_watch: HomeRelayWatcher,
+    /// Relays whose latest connection failed before it was established.
+    upgrade_failures: RelayUpgradeFailures,
     /// Currently bound IP addresses of all sockets
     #[cfg(not(wasm_browser))]
     ip_bind_addrs: Vec<SocketAddr>,
@@ -504,6 +508,22 @@ impl Socket {
 
     pub(crate) fn home_relay_status(&self) -> impl Watcher<Value = Vec<RelayStatus>> + use<> {
         self.home_relay_watch.clone()
+    }
+
+    pub(crate) fn relay_upgrade_failures(&self) -> impl Watcher<Value = Vec<RelayStatus>> + use<> {
+        self.upgrade_failures.watch().map(|failures| {
+            failures
+                .into_iter()
+                .map(|(url, failure)| {
+                    RelayStatus::new(
+                        url,
+                        RelayConnectionState::Disconnected {
+                            last_failure: Some(failure.failure),
+                        },
+                    )
+                })
+                .collect()
+        })
     }
 
     /// Stores a new set of direct addresses.
@@ -918,9 +938,11 @@ impl EndpointInner {
             .unwrap_or_else(RelayMap::empty);
 
         let ipv6_reported = Arc::new(AtomicBool::new(false));
+        let upgrade_failures = RelayUpgradeFailures::default();
 
         let relay_actor_config = RelayActorConfig {
             my_relay: HomeRelayWatch::default(),
+            upgrade_failures: upgrade_failures.clone(),
             secret_key: secret_key.clone(),
             #[cfg(not(wasm_browser))]
             dns_resolver: dns_resolver.clone(),
@@ -1000,6 +1022,7 @@ impl EndpointInner {
             metrics: metrics.clone(),
             local_addrs_watch: transports.local_addrs_watch(),
             home_relay_watch,
+            upgrade_failures: upgrade_failures.clone(),
             #[cfg(not(wasm_browser))]
             ip_bind_addrs: transports.ip_bind_addrs(),
             tls_config: tls_config.clone(),
@@ -1061,6 +1084,7 @@ impl EndpointInner {
             #[cfg(not(wasm_browser))]
             dns_resolver,
             relay_map.clone(),
+            upgrade_failures,
             net_report_config,
             metrics.net_report.clone(),
         );
