@@ -862,7 +862,20 @@ impl ActiveRelayActor {
         }
     }
 
+    /// Handles a message from the relay server.
+    ///
+    /// Any message answers a check, not only its pong: a socket that receives is not silent,
+    /// and under an upload the check's ping can wait long behind what the socket holds.
     fn handle_relay_msg(&mut self, msg: RelayToClientMsg, state: &mut ConnectedRelayState) {
+        let answers_check = state.checked;
+        self.handle_relay_msg_inner(msg, state);
+        if answers_check {
+            state.checked = false;
+            state.ping_tracker.answered();
+        }
+    }
+
+    fn handle_relay_msg_inner(&mut self, msg: RelayToClientMsg, state: &mut ConnectedRelayState) {
         match msg {
             RelayToClientMsg::Datagrams {
                 remote_endpoint_id,
@@ -1093,8 +1106,8 @@ struct ConnectedRelayState {
     ///
     /// This is set to `true` once a pong was received from the server.
     established: bool,
-    /// Whether a [`ActiveRelayMessage::CheckConnection`] armed the ping deadline, and no pong
-    /// came since.
+    /// Whether a [`ActiveRelayMessage::CheckConnection`] armed the ping deadline, and nothing
+    /// came from the relay since.
     checked: bool,
     /// Whether the relay reported that it is rate-limiting this connection.
     ///
@@ -3405,6 +3418,139 @@ mod tests {
         .await
         .std_context("no redial within 3s of the check: it waited for the blocked send")?;
         info!("redialled {:?} after the check", started.elapsed());
+        Ok(())
+    }
+
+    /// A TCP proxy to `target` that passes what the client sends on at 100 KiB/s, and the
+    /// rest at once, counting the bytes passed on.
+    async fn throttling_proxy(
+        target: std::net::SocketAddr,
+    ) -> (
+        RelayUrl,
+        Arc<std::sync::atomic::AtomicUsize>,
+        Arc<std::sync::atomic::AtomicUsize>,
+        AbortOnDropHandle<()>,
+    ) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind proxy");
+        let url = format!("https://{}", listener.local_addr().unwrap())
+            .parse()
+            .unwrap();
+        let flows = Arc::new(AtomicUsize::new(0));
+        let passed = Arc::new(AtomicUsize::new(0));
+        let (counter, passed_on) = (flows.clone(), passed.clone());
+        let task = tokio::spawn(async move {
+            loop {
+                let (client, _) = listener.accept().await.expect("accept");
+                counter.fetch_add(1, Ordering::SeqCst);
+                let relay = tokio::net::TcpStream::connect(target).await.expect("relay");
+                let (mut client_read, mut client_write) = client.into_split();
+                let (mut relay_read, mut relay_write) = relay.into_split();
+                let passed_on = passed_on.clone();
+                tokio::spawn(async move {
+                    let mut chunk = [0u8; 1024];
+                    loop {
+                        let n = match client_read.read(&mut chunk).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => n,
+                        };
+                        if relay_write.write_all(&chunk[..n]).await.is_err() {
+                            return;
+                        }
+                        passed_on.fetch_add(n, Ordering::SeqCst);
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                });
+                tokio::spawn(async move {
+                    tokio::io::copy(&mut relay_read, &mut client_write)
+                        .await
+                        .ok();
+                });
+            }
+        });
+        (url, flows, passed, AbortOnDropHandle::new(task))
+    }
+
+    /// The control beside [`a_check_redials_a_silent_socket_with_an_upload_blocked_in_flight`]:
+    /// checks every 300 ms during an upload that drains slowly to a peer, the send blocked far
+    /// longer than a check's deadline, leave the connection alone. The check's ping waits behind
+    /// the upload, but the peer's datagrams coming back through the relay answer the check.
+    #[tokio::test]
+    #[traced_test]
+    async fn checks_every_300ms_leave_a_slowly_draining_upload_to_a_peer_alone() -> Result {
+        use std::sync::atomic::Ordering;
+
+        use super::RelayConnectionState;
+
+        let (_relay_map, relay_url, server) = test_utils::run_relay_server().await?;
+        let target = server.https_addr().expect("configured");
+        let (peer, _echo) = start_echo_endpoint(relay_url);
+        let (url, flows, passed, _proxy) = throttling_proxy(target).await;
+        let (actor, channels) = test_actor(url.clone(), RelayMap::empty());
+        let home = actor.my_relay.clone();
+        home.set(url.clone(), RelayConnectionState::Connecting);
+        let _actor = AbortOnDropHandle::new(tokio::spawn(actor.run()));
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !home.get().is_some_and(|status| status.is_connected()) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .std_context("not connected")?;
+        // Let the first ping get its pong: the round trip is measured, so a check's deadline
+        // is the shortest, 500 ms.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+
+        let item = RelaySendItem {
+            remote_endpoint: peer,
+            url: url.clone(),
+            datagrams: Datagrams::from(vec![0u8; 32 * 1024]),
+        };
+        // Upload until the actor stops taking datagrams at once, and on after that.
+        let sender = channels._send_datagrams.clone();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let sent =
+                    tokio::time::timeout(Duration::from_millis(200), sender.send(item.clone()));
+                if sent.await.is_err() {
+                    break;
+                }
+            }
+        })
+        .await
+        .std_context("the upload never blocked")?;
+        let _upload = AbortOnDropHandle::new(tokio::spawn(async move {
+            while sender.send(item.clone()).await.is_ok() {}
+        }));
+
+        let before = passed.load(Ordering::SeqCst);
+        for _ in 0..10 {
+            channels
+                .inbox
+                .send(ActiveRelayMessage::CheckConnection {
+                    local_ips: vec![std::net::Ipv4Addr::LOCALHOST.into()],
+                    after_suspension: false,
+                })
+                .await
+                .std_context("send check connection")?;
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+        assert_eq!(
+            flows.load(Ordering::SeqCst),
+            1,
+            "a check redialled a draining upload"
+        );
+        let drained = passed.load(Ordering::SeqCst) - before;
+        assert!(
+            drained > 100 * 1024,
+            "the upload drained {drained} bytes in 3 s"
+        );
         Ok(())
     }
 

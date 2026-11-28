@@ -105,6 +105,13 @@ impl PingTracker {
         Some(self.new_ping_with_timeout(timeout))
     }
 
+    /// The connection showed it is alive some other way than by the pong, as by receiving
+    /// anything: the outstanding ping, if any, is no longer waited for. Its pong, if it comes,
+    /// measures no round trip.
+    pub fn answered(&mut self) {
+        self.inner = None;
+    }
+
     /// Returns the timeout for the next ping.
     ///
     /// Uses 3x the last measured RTT (to account for jitter), falling back to
