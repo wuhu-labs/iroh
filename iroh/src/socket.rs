@@ -965,6 +965,7 @@ impl EndpointInner {
             my_relay: HomeRelayWatch::default(),
             upgrade_failures: upgrade_failures.clone(),
             suspensions: suspensions.clone(),
+            interfaces: Default::default(),
             secret_key: secret_key.clone(),
             #[cfg(not(wasm_browser))]
             dns_resolver: dns_resolver.clone(),

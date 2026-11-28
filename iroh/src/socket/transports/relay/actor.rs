@@ -31,7 +31,7 @@ use std::{
     pin::{Pin, pin},
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 
@@ -177,9 +177,11 @@ struct ActiveRelayActor {
     /// The endpoint's [`Suspensions`], watched in every state: a change is a suspension of the
     /// device the caller reported since this actor last looked.
     suspended: watch::Receiver<u64>,
+    /// The endpoint's local interfaces.
+    interfaces: Interfaces,
 }
 
-/// The local IPs a connection check finds, read from the interfaces.
+/// The local IPs the interfaces of the device hold now.
 async fn local_ips() -> Vec<IpAddr> {
     #[cfg(not(wasm_browser))]
     {
@@ -195,6 +197,84 @@ async fn local_ips() -> Vec<IpAddr> {
     // in the ActiveRelayActor, though.
     #[cfg(wasm_browser)]
     Vec::new()
+}
+
+/// One read of the local interfaces: the IPs it found, sorted, and its number among the reads of
+/// its [`Interfaces`], counted from 1 in the order they started.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Sample {
+    read: u64,
+    ips: Vec<IpAddr>,
+}
+
+impl Sample {
+    /// A sample of `ips` newer than every read, for a check a test sends by hand.
+    #[cfg(test)]
+    fn fresh(mut ips: Vec<IpAddr>) -> Self {
+        ips.sort();
+        ips.dedup();
+        Self {
+            read: u64::MAX,
+            ips,
+        }
+    }
+}
+
+/// What reads the local IPs for [`Interfaces`].
+type ReadIps = Pin<Box<dyn Future<Output = Vec<IpAddr>> + Send>>;
+
+/// The local interfaces of an endpoint as its relay actors read them: every read is numbered when
+/// it starts, and the newest read that finished is kept.
+#[derive(Clone)]
+pub(crate) struct Interfaces(Arc<InterfacesInner>);
+
+struct InterfacesInner {
+    reader: Box<dyn Fn() -> ReadIps + Send + Sync>,
+    reads: AtomicU64,
+    latest: watch::Sender<Sample>,
+}
+
+impl std::fmt::Debug for Interfaces {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Interfaces")
+            .field("reads", &self.0.reads.load(Ordering::SeqCst))
+            .field("latest", &*self.0.latest.borrow())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Default for Interfaces {
+    fn default() -> Self {
+        Self::reading(|| Box::pin(local_ips()))
+    }
+}
+
+impl Interfaces {
+    /// Interfaces whose IPs `reader` reads.
+    fn reading(reader: impl Fn() -> ReadIps + Send + Sync + 'static) -> Self {
+        Self(Arc::new(InterfacesInner {
+            reader: Box::new(reader),
+            reads: AtomicU64::new(0),
+            latest: watch::Sender::new(Sample::default()),
+        }))
+    }
+
+    /// Reads the local IPs, and keeps the sample unless a read that started later finished first.
+    async fn read(&self) -> Sample {
+        let read = self.0.reads.fetch_add(1, Ordering::SeqCst) + 1;
+        let mut ips = (self.0.reader)().await;
+        ips.sort();
+        ips.dedup();
+        let sample = Sample { read, ips };
+        self.0.latest.send_if_modified(|latest| {
+            let newer = latest.read < sample.read;
+            if newer {
+                *latest = sample.clone();
+            }
+            newer
+        });
+        sample
+    }
 }
 
 /// Remembers the last connection check that made the actor dial at once, by restarting a dial
@@ -310,7 +390,7 @@ enum ActiveRelayMessage {
     /// socket with an IP address in this list the relay server will be pinged.  If the
     /// connection uses a local socket with an IP address not in this list the server will
     /// always re-connect.
-    CheckConnection { local_ips: Vec<IpAddr> },
+    CheckConnection { sample: Sample },
     /// Dial now if the actor is waiting out a backoff after failed connections, as when the
     /// caller is about to use this relay: once until a connection is established, so a stream
     /// of retries does not defeat the backoff. Nothing while dialing or connected.
@@ -348,6 +428,7 @@ struct ActiveRelayActorOptions {
     my_relay: HomeRelayWatch,
     upgrade_failures: RelayUpgradeFailures,
     suspensions: Suspensions,
+    interfaces: Interfaces,
 }
 
 /// Configuration needed to create a connection to a relay server.
@@ -422,6 +503,7 @@ impl ActiveRelayActor {
             my_relay,
             upgrade_failures,
             suspensions,
+            interfaces,
         } = opts;
         let relay_map = connection_opts.relay_map.clone();
         let relay_client_builder = Self::create_relay_builder(url.clone(), connection_opts);
@@ -442,6 +524,7 @@ impl ActiveRelayActor {
             dial_checks: DialChecks::default(),
             dial_token: None,
             suspended: suspensions.watch(),
+            interfaces,
         }
     }
 
@@ -555,8 +638,8 @@ impl ActiveRelayActor {
                 }
                 Ok(()) = self.suspended.changed() => {
                     debug!("The device was suspended, ending backoff.");
-                    let local_ips = local_ips().await;
-                    self.dial_checks.suspended(SystemTime::now(), local_ips);
+                    let sample = self.interfaces.read().await;
+                    self.dial_checks.suspended(SystemTime::now(), sample.ips);
                     return true;
                 }
                 msg = self.inbox.recv() => {
@@ -606,8 +689,10 @@ impl ActiveRelayActor {
             ActiveRelayMessage::SetHomeRelay(is_home) => {
                 self.set_home_relay(is_home);
             }
-            ActiveRelayMessage::CheckConnection { local_ips } => {
-                return Some(Nudge::Check { local_ips });
+            ActiveRelayMessage::CheckConnection { sample } => {
+                return Some(Nudge::Check {
+                    local_ips: sample.ips,
+                });
             }
             ActiveRelayMessage::Retry => return Some(Nudge::Retry),
             #[cfg(test)]
@@ -726,8 +811,8 @@ impl ActiveRelayActor {
                 }
                 Ok(()) = self.suspended.changed() => {
                     debug!("The device was suspended, restarting dial.");
-                    let local_ips = local_ips().await;
-                    self.dial_checks.suspended(SystemTime::now(), local_ips);
+                    let sample = self.interfaces.read().await;
+                    self.dial_checks.suspended(SystemTime::now(), sample.ips);
                     dialing_fut.set(self.dial_relay());
                 }
                 msg = self.inbox.recv() => {
@@ -1085,8 +1170,8 @@ impl ActiveRelayActor {
                         .set_status(&self.url, RelayConnectionState::Connected);
                 }
             }
-            ActiveRelayMessage::CheckConnection { local_ips } => match local_addr {
-                Some(addr) if local_ips.contains(&addr.ip()) => {
+            ActiveRelayMessage::CheckConnection { sample } => match local_addr {
+                Some(addr) if sample.ips.contains(&addr.ip()) => {
                     if let Some(data) = state.ping_tracker.check() {
                         state.ping_pending = Some(data);
                     }
@@ -1286,6 +1371,8 @@ pub(crate) struct Config {
     pub upgrade_failures: RelayUpgradeFailures,
     /// The suspensions the caller reported, which every relay actor watches.
     pub suspensions: Suspensions,
+    /// The local interfaces, which every relay actor reads.
+    pub interfaces: Interfaces,
     pub secret_key: SecretKey,
     #[cfg(not(wasm_browser))]
     pub dns_resolver: DnsResolver,
@@ -1831,6 +1918,7 @@ impl RelayActor {
             my_relay: self.config.my_relay.clone(),
             upgrade_failures: self.config.upgrade_failures.clone(),
             suspensions: self.config.suspensions.clone(),
+            interfaces: self.config.interfaces.clone(),
         };
         let actor = ActiveRelayActor::new(opts);
         self.active_relay_tasks.spawn(
@@ -1861,13 +1949,13 @@ impl RelayActor {
     /// Sends a [`ActiveRelayMessage::CheckConnection`] to all active relays with current
     /// local IPs.
     async fn send_check_connection(&self) {
-        let local_ips = local_ips().await;
+        let sample = self.config.interfaces.read().await;
         let send_futs = self.active_relays.values().map(|handle| {
-            let local_ips = local_ips.clone();
+            let sample = sample.clone();
             async move {
                 handle
                     .inbox_addr
-                    .send(ActiveRelayMessage::CheckConnection { local_ips })
+                    .send(ActiveRelayMessage::CheckConnection { sample })
                     .await
                     .ok();
             }
@@ -1971,7 +2059,7 @@ mod tests {
     use super::{
         ActiveRelayActor, ActiveRelayActorOptions, ActiveRelayMessage, ActiveRelayPrioMessage,
         Config, RELAY_INACTIVE_CLEANUP_TIME, RelayActor, RelayActorMessage, RelayConnectionOptions,
-        RelayMap, RelayRecvDatagram, RelaySendItem, UNDELIVERABLE_DATAGRAM_TIMEOUT,
+        RelayMap, RelayRecvDatagram, RelaySendItem, Sample, UNDELIVERABLE_DATAGRAM_TIMEOUT,
     };
     use crate::{
         dns::DnsResolver,
@@ -1992,6 +2080,7 @@ mod tests {
             my_relay: Default::default(),
             upgrade_failures: Default::default(),
             suspensions: Default::default(),
+            interfaces: Default::default(),
             secret_key: SecretKey::from_bytes(&[0u8; 32]),
             dns_resolver: DnsResolver::new(),
             proxy_url: None,
@@ -2049,6 +2138,7 @@ mod tests {
             my_relay: Default::default(),
             upgrade_failures: Default::default(),
             suspensions: Default::default(),
+            interfaces: Default::default(),
         };
         let task = tokio::spawn(ActiveRelayActor::new(opts).run().instrument(span));
         AbortOnDropHandle::new(task)
@@ -2163,6 +2253,7 @@ mod tests {
             my_relay: Default::default(),
             upgrade_failures: Default::default(),
             suspensions: Default::default(),
+            interfaces: Default::default(),
             secret_key: SecretKey::from_bytes(&[1u8; 32]),
             dns_resolver: DnsResolver::new(),
             proxy_url: None,
@@ -2233,7 +2324,7 @@ mod tests {
         info!(?local_addr, "check connection with addr");
         inbox_tx
             .send(ActiveRelayMessage::CheckConnection {
-                local_ips: vec![local_addr.ip()],
+                sample: Sample::fresh(vec![local_addr.ip()]),
             })
             .await
             .std_context("send check connection message")?;
@@ -2261,7 +2352,7 @@ mod tests {
         info!("check connection");
         inbox_tx
             .send(ActiveRelayMessage::CheckConnection {
-                local_ips: Vec::new(),
+                sample: Sample::fresh(Vec::new()),
             })
             .await
             .std_context("send check connection msg")?;
@@ -2711,6 +2802,7 @@ mod tests {
             my_relay: Default::default(),
             upgrade_failures: Default::default(),
             suspensions: Default::default(),
+            interfaces: Default::default(),
         };
         let channels = ActorChannels {
             prio_inbox: prio_inbox_tx,
@@ -2771,7 +2863,7 @@ mod tests {
         channels
             .inbox
             .send(ActiveRelayMessage::CheckConnection {
-                local_ips: Vec::new(),
+                sample: Sample::fresh(Vec::new()),
             })
             .await
             .expect("actor alive");
@@ -2839,7 +2931,7 @@ mod tests {
         stalled_rx.await.std_context("first dial never arrived")?;
         inbox_tx
             .send(ActiveRelayMessage::CheckConnection {
-                local_ips: Vec::new(),
+                sample: Sample::fresh(Vec::new()),
             })
             .await
             .std_context("send check connection")?;
@@ -2897,7 +2989,7 @@ mod tests {
         channels
             .inbox
             .send(ActiveRelayMessage::CheckConnection {
-                local_ips: Vec::new(),
+                sample: Sample::fresh(Vec::new()),
             })
             .await
             .std_context("send check connection")?;
@@ -2939,7 +3031,7 @@ mod tests {
         channels
             .inbox
             .send(ActiveRelayMessage::CheckConnection {
-                local_ips: vec![std::net::Ipv4Addr::LOCALHOST.into()],
+                sample: Sample::fresh(vec![std::net::Ipv4Addr::LOCALHOST.into()]),
             })
             .await
             .std_context("send check connection")?;
@@ -3048,7 +3140,7 @@ mod tests {
         tokio::time::pause();
         let (mut actor, channels) = undialable_actor();
         let check = || ActiveRelayMessage::CheckConnection {
-            local_ips: vec![std::net::Ipv4Addr::new(192, 168, 1, 2).into()],
+            sample: Sample::fresh(vec![std::net::Ipv4Addr::new(192, 168, 1, 2).into()]),
         };
         let checks = {
             let inbox = channels.inbox.clone();
@@ -3130,7 +3222,7 @@ mod tests {
         channels
             .inbox
             .send(ActiveRelayMessage::CheckConnection {
-                local_ips: Vec::new(),
+                sample: Sample::fresh(Vec::new()),
             })
             .await
             .std_context("send check connection")?;
@@ -3330,7 +3422,7 @@ mod tests {
                 channels
                     .inbox
                     .send(ActiveRelayMessage::CheckConnection {
-                        local_ips: vec![std::net::Ipv4Addr::LOCALHOST.into()],
+                        sample: Sample::fresh(vec![std::net::Ipv4Addr::LOCALHOST.into()]),
                     })
                     .await
                     .ok();
@@ -3356,7 +3448,7 @@ mod tests {
         channels
             .inbox
             .send(ActiveRelayMessage::CheckConnection {
-                local_ips: vec![std::net::Ipv4Addr::LOCALHOST.into()],
+                sample: Sample::fresh(vec![std::net::Ipv4Addr::LOCALHOST.into()]),
             })
             .await
             .ok();
@@ -3531,7 +3623,7 @@ mod tests {
         home.set(url.clone(), RelayConnectionState::Connecting);
         let _actor = AbortOnDropHandle::new(tokio::spawn(actor.run()));
         let check = |ip: std::net::Ipv4Addr| ActiveRelayMessage::CheckConnection {
-            local_ips: vec![ip.into()],
+            sample: Sample::fresh(vec![ip.into()]),
         };
         let flow = async |n: usize| {
             tokio::time::timeout(Duration::from_secs(2), async {
@@ -3688,7 +3780,7 @@ mod tests {
         channels
             .inbox
             .send(ActiveRelayMessage::CheckConnection {
-                local_ips: vec![std::net::Ipv4Addr::LOCALHOST.into()],
+                sample: Sample::fresh(vec![std::net::Ipv4Addr::LOCALHOST.into()]),
             })
             .await
             .std_context("send check connection")?;
@@ -3798,7 +3890,9 @@ mod tests {
         let check = async |local_ips: Vec<std::net::IpAddr>| {
             channels
                 .inbox
-                .send(ActiveRelayMessage::CheckConnection { local_ips })
+                .send(ActiveRelayMessage::CheckConnection {
+                    sample: Sample::fresh(local_ips),
+                })
                 .await
                 .ok();
         };
@@ -4047,7 +4141,7 @@ mod tests {
             AbortOnDropHandle::new(tokio::spawn(async move {
                 loop {
                     let check = ActiveRelayMessage::CheckConnection {
-                        local_ips: vec![std::net::Ipv4Addr::LOCALHOST.into()],
+                        sample: Sample::fresh(vec![std::net::Ipv4Addr::LOCALHOST.into()]),
                     };
                     if inbox.send(check).await.is_err() {
                         return;
@@ -4103,7 +4197,7 @@ mod tests {
         };
         let local: std::net::SocketAddr = (std::net::Ipv4Addr::LOCALHOST, 4242).into();
         let check = || ActiveRelayMessage::CheckConnection {
-            local_ips: vec![local.ip()],
+            sample: Sample::fresh(vec![local.ip()]),
         };
         let frame = || RelayToClientMsg::EndpointGone(SecretKey::from_bytes(&[3u8; 32]).public());
 
@@ -4247,7 +4341,7 @@ mod tests {
             channels
                 .inbox
                 .send(ActiveRelayMessage::CheckConnection {
-                    local_ips: vec![std::net::Ipv4Addr::LOCALHOST.into()],
+                    sample: Sample::fresh(vec![std::net::Ipv4Addr::LOCALHOST.into()]),
                 })
                 .await
                 .std_context("send check connection")?;

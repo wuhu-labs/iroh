@@ -455,6 +455,7 @@ mod tests {
             my_relay: HomeRelayWatch::default(),
             upgrade_failures: Default::default(),
             suspensions,
+            interfaces: Default::default(),
             secret_key: SecretKey::from_bytes(&[7u8; 32]),
             dns_resolver: DnsResolver::new(),
             proxy_url: None,
