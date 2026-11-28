@@ -230,6 +230,8 @@ enum RelayConnectionError {
     Handshake { source: RunError },
     #[error("Lost connection to relay server")]
     Established { source: RunError },
+    #[error("Relay server failed a connection check")]
+    Check { source: RunError },
 }
 
 #[allow(missing_docs)]
@@ -334,11 +336,17 @@ impl ActiveRelayActor {
         while let Err(err) = self.run_once().await {
             debug!("{err:#}");
             let was_established = matches!(err, RelayConnectionError::Established { .. });
+            let failed_check = matches!(err, RelayConnectionError::Check { .. });
             let last_failure = Some(Arc::new(RelayConnectionFailure::new(err)));
             self.my_relay.set_status(
                 &self.url,
                 RelayConnectionState::Disconnected { last_failure },
             );
+            if failed_check {
+                // The network changed under a connection that then stayed silent: redial at once,
+                // whatever the backoff of the dials before it.
+                continue;
+            }
             if !was_established {
                 // If dialing failed, or if the relay connection failed before we received a pong,
                 // we wait an exponentially increasing time until we attempt to reconnect again.
@@ -616,6 +624,7 @@ impl ActiveRelayActor {
             last_packet_src: None,
             pong_pending: None,
             established: false,
+            checked: false,
             rate_limited: false,
             #[cfg(test)]
             test_pong: None,
@@ -682,6 +691,7 @@ impl ActiveRelayActor {
                         ActiveRelayMessage::CheckConnection { local_ips } => {
                             match client_stream.local_addr() {
                                 Some(addr) if local_ips.contains(&addr.ip()) => {
+                                    state.checked = true;
                                     if let Some(data) = state.ping_tracker.check() {
                                         let fut = client_sink.send(ClientToRelayMsg::Ping(data));
                                         self.run_sending(fut, &mut state, &mut client_stream).await?;
@@ -824,6 +834,7 @@ impl ActiveRelayActor {
                 }
                 state.ping_tracker.pong_received(data);
                 state.established = true;
+                state.checked = false;
             }
             RelayToClientMsg::Status(status) => match status {
                 Status::Healthy => info!("Relay server reports: {status}"),
@@ -945,6 +956,9 @@ struct ConnectedRelayState {
     ///
     /// This is set to `true` once a pong was received from the server.
     established: bool,
+    /// Whether a [`ActiveRelayMessage::CheckConnection`] armed the ping deadline, and no pong
+    /// came since.
+    checked: bool,
     /// Whether the relay reported that it is rate-limiting this connection.
     ///
     /// Used to count each affected connection only once.
@@ -955,7 +969,9 @@ struct ConnectedRelayState {
 
 impl ConnectedRelayState {
     fn map_err(&self, error: RunError) -> RelayConnectionError {
-        if self.established {
+        if self.checked && matches!(error, RunError::PingTimeout { .. }) {
+            e!(RelayConnectionError::Check, error)
+        } else if self.established {
             e!(RelayConnectionError::Established, error)
         } else {
             e!(RelayConnectionError::Handshake, error)
@@ -2441,6 +2457,172 @@ mod tests {
             .await
             .std_context("send check connection")?;
         assert_eq!(next_token().await.as_deref(), Some("second"));
+        Ok(())
+    }
+
+    /// A relay server over plain HTTP, so that a test proxy can read its frames.
+    async fn run_plain_relay_server() -> Result<(RelayUrl, iroh_relay::server::Server)> {
+        use iroh_relay::server::{RelayConfig as RelayServerConfig, Server, ServerConfig};
+        let mut config = ServerConfig::default();
+        config.relay = Some(RelayServerConfig::new((std::net::Ipv4Addr::LOCALHOST, 0)));
+        let server = Server::spawn(config).await.std_context("spawn relay")?;
+        let addr = server.http_addr().expect("configured");
+        Ok((format!("http://{addr}").parse().unwrap(), server))
+    }
+
+    /// The length of the WebSocket frame at the start of `buf`, and whether it carries a relay
+    /// Pong, once all of it is there.
+    fn websocket_frame(buf: &[u8]) -> Option<(usize, bool)> {
+        let (&first, &second) = (buf.first()?, buf.get(1)?);
+        let (len, mut offset) = match second & 0x7f {
+            126 => (
+                u16::from_be_bytes(buf.get(2..4)?.try_into().unwrap()) as usize,
+                4,
+            ),
+            127 => (
+                u64::from_be_bytes(buf.get(2..10)?.try_into().unwrap()) as usize,
+                10,
+            ),
+            len => (len as usize, 2),
+        };
+        if second & 0x80 != 0 {
+            offset += 4;
+        }
+        let payload = buf.get(offset..offset + len)?;
+        let binary = first & 0x0f == 2;
+        let pong =
+            binary && payload.first() == Some(&(iroh_relay::protos::common::FrameType::Pong as u8));
+        Some((offset + len, pong))
+    }
+
+    /// A TCP forwarder to a plain HTTP relay at `target` that closes its first `refused` flows
+    /// at once and drops every relay Pong on the later ones, so their pings never answer.
+    /// Returns its URL and a count of the flows it accepted.
+    async fn pong_dropping_proxy(
+        target: std::net::SocketAddr,
+        refused: usize,
+    ) -> (
+        RelayUrl,
+        Arc<std::sync::atomic::AtomicUsize>,
+        AbortOnDropHandle<()>,
+    ) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind proxy");
+        let url = format!("http://{}", listener.local_addr().unwrap())
+            .parse()
+            .unwrap();
+        let flows = Arc::new(AtomicUsize::new(0));
+        let counter = flows.clone();
+        let task = tokio::spawn(async move {
+            loop {
+                let (client, _) = listener.accept().await.expect("accept");
+                if counter.fetch_add(1, Ordering::SeqCst) < refused {
+                    drop(client);
+                    continue;
+                }
+                let relay = tokio::net::TcpStream::connect(target).await.expect("relay");
+                let (mut client_read, mut client_write) = client.into_split();
+                let (mut relay_read, mut relay_write) = relay.into_split();
+                tokio::spawn(async move {
+                    tokio::io::copy(&mut client_read, &mut relay_write)
+                        .await
+                        .ok();
+                });
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut chunk = vec![0u8; 16 * 1024];
+                    let mut upgraded = false;
+                    loop {
+                        if !upgraded {
+                            if let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                if client_write.write_all(&buf[..end + 4]).await.is_err() {
+                                    return;
+                                }
+                                buf.drain(..end + 4);
+                                upgraded = true;
+                            }
+                        }
+                        while upgraded && let Some((len, pong)) = websocket_frame(&buf) {
+                            if !pong && client_write.write_all(&buf[..len]).await.is_err() {
+                                return;
+                            }
+                            buf.drain(..len);
+                        }
+                        match relay_read.read(&mut chunk).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                        }
+                    }
+                });
+            }
+        });
+        (url, flows, AbortOnDropHandle::new(task))
+    }
+
+    /// A check's deadline that passes before the relay ever answered a ping redials at once:
+    /// the dials that failed before this connection do not make it wait out their backoff.
+    #[tokio::test]
+    #[traced_test]
+    async fn a_checks_deadline_before_the_first_pong_redials_without_the_dials_backoff() -> Result {
+        use std::sync::atomic::Ordering;
+
+        use super::RelayConnectionState;
+
+        const REFUSED: usize = 9;
+        let (relay_url, _server) = run_plain_relay_server().await?;
+        let target = relay_url
+            .port()
+            .map(|port| std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port)))
+            .unwrap();
+        let (url, flows, _proxy) = pong_dropping_proxy(target, REFUSED).await;
+        let (actor, channels) = test_actor(url.clone(), RelayMap::empty());
+        let home = actor.my_relay.clone();
+        home.set(url.clone(), RelayConnectionState::Connecting);
+        let metrics = actor.metrics.clone();
+        let failed = || metrics.relay_conns_failed.get() as usize;
+        let _actor = AbortOnDropHandle::new(tokio::spawn(actor.run()));
+        let check =
+            |local_ips: Vec<std::net::IpAddr>| ActiveRelayMessage::CheckConnection { local_ips };
+
+        // Each refused dial grows the backoff; a check ends each wait so this takes no time.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut ended = 0;
+            while flows.load(Ordering::SeqCst) <= REFUSED {
+                let disconnected =
+                    matches!(home.get().map(|status| status.is_connected()), Some(false));
+                if disconnected && failed() > ended {
+                    ended = failed();
+                    channels.inbox.send(check(Vec::new())).await.ok();
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            while !home.get().is_some_and(|status| status.is_connected()) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .std_context("not connected after the refused dials")?;
+        assert_eq!(failed(), REFUSED, "every refused flow failed a dial");
+
+        let started = std::time::Instant::now();
+        channels
+            .inbox
+            .send(check(vec![std::net::Ipv4Addr::LOCALHOST.into()]))
+            .await
+            .std_context("send check connection")?;
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while flows.load(Ordering::SeqCst) == REFUSED + 1 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .std_context("no redial within 3s of the check: the deadline waited out the backoff")?;
+        info!("redialled {:?} after the check", started.elapsed());
         Ok(())
     }
 
