@@ -77,6 +77,13 @@ const ACTOR_MAX_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const DATAGRAM_SEND_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_DATAGRAM_SEND_TASKS: usize = 16;
 
+/// How long the addresses a dial named keep getting the remote's packets beside the selected
+/// path: as long as a handshake can take, the default QUIC idle timeout.
+const DIAL_ADDRS_TTL: Duration = Duration::from_secs(30);
+
+/// At most this many addresses from recent dials are kept, the most recently named.
+const MAX_DIAL_ADDRS: usize = 16;
+
 /// A stream of events from all paths for all connections.
 ///
 /// The connection is identified using [`ConnId`].  The event `Err` variant happens when the
@@ -156,11 +163,11 @@ struct State {
     ///
     /// We only select a path once the path is functional in Noq.
     selected_path: Option<transports::FourTuple>,
-    /// The addresses the latest dial named ([`RemoteStateMessage::ResolveRemote`]).
+    /// The addresses recent dials named ([`RemoteStateMessage::ResolveRemote`]).
     ///
     /// A new connection's packets go to them beside the selected path: that path may belong to
     /// a connection still open over a relay that died, while the dial names the way that works.
-    dial_addrs: Vec<transports::Addr>,
+    dial_addrs: DialAddrs,
     /// Time at which we should schedule the next holepunch attempt.
     scheduled_holepunch: Option<Instant>,
     /// When to next attempt opening paths in [`Self::pending_open_paths`].
@@ -203,7 +210,7 @@ impl RemoteStateActor {
                 paths: RemotePathState::new(metrics),
                 last_holepunch: None,
                 selected_path: Default::default(),
-                dial_addrs: Vec::new(),
+                dial_addrs: DialAddrs::default(),
                 scheduled_holepunch: None,
                 scheduled_open_path: None,
                 pending_open_paths: VecDeque::new(),
@@ -794,6 +801,42 @@ impl RemoteStateActor {
     }
 }
 
+/// The addresses recent dials named, each with when a dial last named it.
+///
+/// Dials of one remote overlap, and their packets all go to the same mapped address: a dial
+/// naming stale addresses must not take away the addresses of a dial still in its handshake.
+/// So every dial's addresses are kept for [`DIAL_ADDRS_TTL`] after a dial last named them.
+#[derive(Debug, Default)]
+struct DialAddrs {
+    named: Vec<(transports::Addr, Instant)>,
+}
+
+impl DialAddrs {
+    /// A dial at `now` named `addrs`.
+    fn named(&mut self, now: Instant, addrs: impl Iterator<Item = transports::Addr>) {
+        for addr in addrs {
+            match self.named.iter_mut().find(|(named, _)| *named == addr) {
+                Some((_, when)) => *when = now,
+                None => self.named.push((addr, now)),
+            }
+        }
+        self.named
+            .retain(|(_, when)| now.saturating_duration_since(*when) < DIAL_ADDRS_TTL);
+        if self.named.len() > MAX_DIAL_ADDRS {
+            self.named.sort_by_key(|(_, when)| std::cmp::Reverse(*when));
+            self.named.truncate(MAX_DIAL_ADDRS);
+        }
+    }
+
+    /// The addresses a dial named less than [`DIAL_ADDRS_TTL`] before `now`.
+    fn live(&self, now: Instant) -> impl Iterator<Item = &transports::Addr> {
+        self.named
+            .iter()
+            .filter(move |(_, when)| now.saturating_duration_since(*when) < DIAL_ADDRS_TTL)
+            .map(|(addr, _)| addr)
+    }
+}
+
 impl State {
     /// Handles [`RemoteStateMessage::SendDatagram`].
     fn handle_msg_send_datagram(
@@ -822,7 +865,7 @@ impl State {
             let selected = addr.remote();
             let mut targets: SmallVec<[transports::FourTuple; 8]> =
                 smallvec![transports::FourTuple::from_remote(selected.clone())];
-            for addr in &self.dial_addrs {
+            for addr in self.dial_addrs.live(Instant::now()) {
                 if *addr != selected && !is_own(addr) {
                     targets.push(transports::FourTuple::from_remote(addr.clone()));
                 }
@@ -884,9 +927,9 @@ impl State {
         addrs: BTreeSet<TransportAddr>,
         tx: oneshot::Sender<Result<(), AddressLookupFailed>>,
     ) {
-        self.dial_addrs = to_transports_addr(self.endpoint_id, addrs).collect();
-        self.paths
-            .insert_multiple(self.dial_addrs.iter().cloned(), Source::App);
+        let addrs: Vec<_> = to_transports_addr(self.endpoint_id, addrs).collect();
+        self.dial_addrs.named(Instant::now(), addrs.iter().cloned());
+        self.paths.insert_multiple(addrs.into_iter(), Source::App);
         self.paths.resolve_remote(tx);
         // Start Address Lookup if we have no selected path.
         self.trigger_address_lookup();
@@ -1583,6 +1626,56 @@ async fn maybe_next<S: Stream + Unpin>(maybe_stream: Option<&mut S>) -> Option<O
 #[cfg(all(test, not(wasm_browser)))]
 mod tests {
     use super::*;
+
+    /// A dial naming other addresses keeps those of the dials before it, each for
+    /// [`DIAL_ADDRS_TTL`] after a dial last named it.
+    #[test]
+    fn dial_addrs_keep_every_recent_dials_addresses_for_their_ttl() {
+        let peer = iroh_base::SecretKey::from_bytes(&[1; 32]).public();
+        let relay = |name: &str| {
+            transports::Addr::Relay(format!("https://{name}.example").parse().unwrap(), peer)
+        };
+        let (a, b) = (relay("a"), relay("b"));
+        let live = |addrs: &DialAddrs, now| addrs.live(now).cloned().collect::<Vec<_>>();
+        let t = Instant::now();
+        let second = Duration::from_secs(1);
+
+        let mut addrs = DialAddrs::default();
+        addrs.named(t, [b.clone()].into_iter());
+        addrs.named(t + second, [a.clone()].into_iter());
+        assert_eq!(
+            live(&addrs, t + second),
+            [b.clone(), a.clone()],
+            "a stale dial keeps B"
+        );
+        assert_eq!(
+            live(&addrs, t + DIAL_ADDRS_TTL),
+            [a.clone()],
+            "B's TTL ran out"
+        );
+        addrs.named(t + 20 * second, [b.clone()].into_iter());
+        assert_eq!(
+            live(&addrs, t + DIAL_ADDRS_TTL + 2 * second),
+            [b.clone()],
+            "named again, B lives on; A ran out"
+        );
+        assert!(live(&addrs, t + 20 * second + DIAL_ADDRS_TTL).is_empty());
+
+        let mut addrs = DialAddrs::default();
+        for n in 0..MAX_DIAL_ADDRS + 4 {
+            addrs.named(
+                t + n as u32 * Duration::from_millis(1),
+                [relay(&format!("r{n}"))].into_iter(),
+            );
+        }
+        let kept = live(&addrs, t + second);
+        assert_eq!(kept.len(), MAX_DIAL_ADDRS);
+        assert!(
+            kept.contains(&relay(&format!("r{}", MAX_DIAL_ADDRS + 3))),
+            "keeps the newest"
+        );
+        assert!(!kept.contains(&relay("r0")), "drops the oldest");
+    }
 
     #[tokio::test]
     async fn blocked_relay_does_not_delay_direct_initial() {
