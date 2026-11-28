@@ -174,8 +174,9 @@ struct ActiveRelayActor {
     dial_checks: DialChecks,
     /// The auth token the dial in flight presents.
     dial_token: Option<String>,
-    /// The reads of the interfaces that had started when the last dial did.
-    dial_reads: u64,
+    /// The number of the newest finished read of the interfaces when the last dial started: what
+    /// that dial ran on.
+    dial_read: u64,
     /// The endpoint's [`Suspensions`], watched in every state: a change is a suspension of the
     /// device the caller reported since this actor last looked.
     suspended: watch::Receiver<u64>,
@@ -278,14 +279,9 @@ impl Interfaces {
         sample
     }
 
-    /// The reads that have started.
-    fn started(&self) -> u64 {
-        self.0.reads.load(Ordering::SeqCst)
-    }
-
-    /// The IPs the newest read that finished found.
-    fn latest(&self) -> Vec<IpAddr> {
-        self.0.latest.borrow().ips.clone()
+    /// The newest read that finished.
+    fn latest(&self) -> Sample {
+        self.0.latest.borrow().clone()
     }
 }
 
@@ -535,7 +531,7 @@ impl ActiveRelayActor {
             upgrade_failures,
             dial_checks: DialChecks::default(),
             dial_token: None,
-            dial_reads: 0,
+            dial_read: 0,
             suspended: suspensions.watch(),
             interfaces,
         }
@@ -652,7 +648,7 @@ impl ActiveRelayActor {
                 Ok(()) = self.suspended.changed() => {
                     debug!("The device was suspended, ending backoff.");
                     self.dial_checks
-                        .suspended(SystemTime::now(), self.interfaces.latest());
+                        .suspended(SystemTime::now(), self.interfaces.latest().ips);
                     return true;
                 }
                 msg = self.inbox.recv() => {
@@ -822,7 +818,7 @@ impl ActiveRelayActor {
                 Ok(()) = self.suspended.changed() => {
                     debug!("The device was suspended, restarting dial.");
                     self.dial_checks
-                        .suspended(SystemTime::now(), self.interfaces.latest());
+                        .suspended(SystemTime::now(), self.interfaces.latest().ips);
                     dialing_fut.set(self.dial_relay());
                 }
                 msg = self.inbox.recv() => {
@@ -860,13 +856,13 @@ impl ActiveRelayActor {
         }
     }
 
-    /// Whether a check that read `sample` makes the actor dial at once. Not if its read started
-    /// before the last dial did, which is newer than what it found, unless the relay map holds
-    /// other credentials than that dial presents; otherwise as [`DialChecks::acts`] says.
+    /// Whether a check that read `sample` makes the actor dial at once. Not if the last dial ran
+    /// on that read or a newer one, unless the relay map holds other credentials than that dial
+    /// presents; otherwise as [`DialChecks::acts`] says.
     fn check_acts(&mut self, sample: Sample) -> bool {
         let forced = self.dial_token != self.current_token();
-        if !forced && sample.read <= self.dial_reads {
-            debug!("A check read before the last dial started, leaving it alone.");
+        if !forced && sample.read <= self.dial_read {
+            debug!("A check of interfaces the last dial ran on, leaving it alone.");
             return false;
         }
         self.dial_checks.acts(SystemTime::now(), sample.ips, forced)
@@ -888,7 +884,7 @@ impl ActiveRelayActor {
     fn dial_relay(&mut self) -> impl Future<Output = Result<Client, DialError>> + use<> {
         let mut client_builder = self.relay_client_builder.clone();
         self.dial_token = self.current_token();
-        self.dial_reads = self.interfaces.started();
+        self.dial_read = self.interfaces.latest().read;
         if let Some(token) = self.dial_token.clone() {
             client_builder = client_builder.auth_token(token);
         }
@@ -1192,8 +1188,8 @@ impl ActiveRelayActor {
                         .set_status(&self.url, RelayConnectionState::Connected);
                 }
             }
-            ActiveRelayMessage::CheckConnection { sample } if sample.read <= self.dial_reads => {
-                debug!("A check read before this connection's dial started, ignoring it.");
+            ActiveRelayMessage::CheckConnection { sample } if sample.read <= self.dial_read => {
+                debug!("A check of interfaces this connection's dial ran on, ignoring it.");
             }
             ActiveRelayMessage::CheckConnection { sample } => match local_addr {
                 Some(addr) if sample.ips.contains(&addr.ip()) => {
