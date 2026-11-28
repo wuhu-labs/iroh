@@ -31,7 +31,7 @@ use std::{
     pin::{Pin, pin},
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, Ordering},
     },
 };
 
@@ -53,7 +53,7 @@ use n0_future::{
 };
 use n0_watcher::Watchable;
 use netwatch::interfaces;
-use tokio::sync::{Notify, mpsc, oneshot};
+use tokio::sync::{Notify, mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 use tracing::{Instrument, Level, debug, error, event, info, info_span, instrument, trace, warn};
 use url::Url;
@@ -174,9 +174,9 @@ struct ActiveRelayActor {
     dial_checks: DialChecks,
     /// The auth token the dial in flight presents.
     dial_token: Option<String>,
-    /// The endpoint's suspensions, and how many of them this actor's checks have taken in.
-    suspensions: Suspensions,
-    seen_suspensions: u64,
+    /// The endpoint's [`Suspensions`], watched in every state: a change is a suspension of the
+    /// device the caller reported since this actor last looked.
+    suspended: watch::Receiver<u64>,
 }
 
 /// Remembers the last connection check that made the actor dial at once, by restarting a dial
@@ -188,9 +188,9 @@ struct ActiveRelayActor {
 /// the checks.
 ///
 /// Its age is wall-clock time: a monotonic clock may stop while the device sleeps, and a dial
-/// started before a sleep has to be restarted by the first check after it. A caller that knows
-/// the device was suspended says so, and that check acts whatever the age: a short suspension
-/// can kill a dial's socket without moving the wall clock far.
+/// started before a sleep has to be restarted by the first check after it. A suspension the
+/// caller reports makes the actor dial at once whatever the age, see [`Suspensions`]: a short
+/// suspension can kill a dial's socket without moving the wall clock far.
 #[derive(Debug, Default)]
 struct DialChecks {
     /// When the last check that acted ran, and the interfaces it found, sorted.
@@ -203,12 +203,8 @@ struct DialChecks {
 /// What a message to a disconnected actor asks of its dial or backoff.
 #[derive(Debug)]
 enum Nudge {
-    /// A connection check, which found `local_ips`; `suspended` if a suspension was noted since
-    /// the last.
-    Check {
-        local_ips: Vec<IpAddr>,
-        suspended: bool,
-    },
+    /// A connection check, which found `local_ips`.
+    Check { local_ips: Vec<IpAddr> },
     /// End the backoff.
     Retry,
 }
@@ -231,8 +227,8 @@ impl DialChecks {
     /// the dial in flight or ending the backoff; if so, it is recorded as the last that acted.
     ///
     /// It acts unless a check acted less than [`DIAL_CHECK_WINDOW`] ago on the same interfaces
-    /// and this check is not `forced`: the caller says the device was suspended, or the last
-    /// dial presents credentials the relay map no longer holds.
+    /// and this check is not `forced`: the last dial presents credentials the relay map no
+    /// longer holds.
     fn acts(&mut self, now: SystemTime, mut local_ips: Vec<IpAddr>, forced: bool) -> bool {
         local_ips.sort();
         local_ips.dedup();
@@ -247,25 +243,41 @@ impl DialChecks {
         self.acted = Some((now, local_ips));
         true
     }
+
+    /// A suspension made the actor dial at once at `now`: it counts as a check that acted, on
+    /// the interfaces the last one found, so the check the caller sends beside it does not
+    /// restart that dial again on the same network.
+    fn suspended(&mut self, now: SystemTime) {
+        let local_ips = self.acted.take().map(|(_, ips)| ips).unwrap_or_default();
+        self.acted = Some((now, local_ips));
+    }
 }
 
-/// Counts the suspensions of the device the caller reported, for every relay actor of an
-/// endpoint.
+/// The suspensions of the device the caller reported, a generation every relay actor of an
+/// endpoint watches in each of its states, dialing, backing off and connected.
 ///
-/// A count, not a message, so that it cannot be lost: a check after a suspension can be
-/// dropped on the way to the actors, as when their mailbox is full of earlier checks, and the
-/// next check any actor handles still finds that a suspension happened since its last.
-#[derive(Debug, Clone, Default)]
-pub(crate) struct Suspensions(Arc<AtomicU64>);
+/// Not a message: noting one wakes every actor at once, whatever its mailbox holds, and nothing
+/// waits for a later check. An actor that sees it restarts its dial, ends its backoff, or checks
+/// its connection's socket with a ping on a check's deadline.
+#[derive(Debug, Clone)]
+pub(crate) struct Suspensions(Arc<watch::Sender<u64>>);
+
+impl Default for Suspensions {
+    fn default() -> Self {
+        Self(Arc::new(watch::Sender::new(0)))
+    }
+}
 
 impl Suspensions {
     /// The caller says the device was suspended.
     pub(crate) fn note(&self) {
-        self.0.fetch_add(1, Ordering::SeqCst);
+        self.0
+            .send_modify(|generation| *generation = generation.wrapping_add(1));
     }
 
-    fn count(&self) -> u64 {
-        self.0.load(Ordering::SeqCst)
+    /// Watches the suspensions noted from now on.
+    fn watch(&self) -> watch::Receiver<u64> {
+        self.0.subscribe()
     }
 }
 
@@ -279,10 +291,6 @@ enum ActiveRelayMessage {
     /// socket with an IP address in this list the relay server will be pinged.  If the
     /// connection uses a local socket with an IP address not in this list the server will
     /// always re-connect.
-    ///
-    /// If a suspension was noted in [`Suspensions`] since this actor last handled a check, the
-    /// device was suspended: a dial in flight is restarted, a backoff ended, whatever the checks
-    /// before.
     CheckConnection { local_ips: Vec<IpAddr> },
     /// Dial now if the actor is waiting out a backoff after failed connections, as when the
     /// caller is about to use this relay: once until a connection is established, so a stream
@@ -414,18 +422,8 @@ impl ActiveRelayActor {
             upgrade_failures,
             dial_checks: DialChecks::default(),
             dial_token: None,
-            seen_suspensions: suspensions.count(),
-            suspensions,
+            suspended: suspensions.watch(),
         }
-    }
-
-    /// Whether the caller noted a suspension since this actor last handled a check, which it
-    /// then has taken in.
-    fn take_suspension(&mut self) -> bool {
-        let count = self.suspensions.count();
-        let suspended = count != self.seen_suspensions;
-        self.seen_suspensions = count;
-        suspended
     }
 
     fn create_relay_builder(
@@ -536,14 +534,19 @@ impl ActiveRelayActor {
                         }
                     }
                 }
+                Ok(()) = self.suspended.changed() => {
+                    debug!("The device was suspended, ending backoff.");
+                    self.dial_checks.suspended(SystemTime::now());
+                    return true;
+                }
                 msg = self.inbox.recv() => {
                     let Some(msg) = msg else {
                         debug!("Inbox closed, shutdown.");
                         return false;
                     };
                     match self.handle_msg_while_disconnected(msg) {
-                        Some(Nudge::Check { local_ips, suspended }) => {
-                            let forced = suspended || self.dial_token != self.current_token();
+                        Some(Nudge::Check { local_ips }) => {
+                            let forced = self.dial_token != self.current_token();
                             if self.dial_checks.acts(SystemTime::now(), local_ips, forced) {
                                 debug!("Network changed, ending backoff.");
                                 return true;
@@ -584,10 +587,7 @@ impl ActiveRelayActor {
                 self.set_home_relay(is_home);
             }
             ActiveRelayMessage::CheckConnection { local_ips } => {
-                return Some(Nudge::Check {
-                    local_ips,
-                    suspended: self.take_suspension(),
-                });
+                return Some(Nudge::Check { local_ips });
             }
             ActiveRelayMessage::Retry => return Some(Nudge::Retry),
             #[cfg(test)]
@@ -704,16 +704,21 @@ impl ActiveRelayActor {
                         }
                     }
                 }
+                Ok(()) = self.suspended.changed() => {
+                    debug!("The device was suspended, restarting dial.");
+                    self.dial_checks.suspended(SystemTime::now());
+                    dialing_fut.set(self.dial_relay());
+                }
                 msg = self.inbox.recv() => {
                     let Some(msg) = msg else {
                         debug!("Inbox closed, shutdown.");
                         break None;
                     };
                     // A retry leaves a dial in flight alone.
-                    if let Some(Nudge::Check { local_ips, suspended }) =
+                    if let Some(Nudge::Check { local_ips }) =
                         self.handle_msg_while_disconnected(msg)
                     {
-                        let forced = suspended || self.dial_token != self.current_token();
+                        let forced = self.dial_token != self.current_token();
                         if self.dial_checks.acts(SystemTime::now(), local_ips, forced) {
                             debug!("Network changed, restarting dial.");
                             dialing_fut.set(self.dial_relay());
@@ -847,6 +852,9 @@ impl ActiveRelayActor {
                         let fut = client_sink.send(ClientToRelayMsg::Ping(data));
                         self.run_sending(fut, &mut state, &mut client_stream).await?;
                     }
+                }
+                Ok(()) = self.suspended.changed() => {
+                    Self::check_after_suspension(&mut state);
                 }
                 msg = self.inbox.recv() => {
                     let Some(msg) = msg else {
@@ -1022,6 +1030,15 @@ impl ActiveRelayActor {
         }
     }
 
+    /// A suspension of the device can have killed the connection's socket: it proves itself
+    /// within a check's deadline, with a ping the connected loop sends next.
+    fn check_after_suspension(state: &mut ConnectedRelayState) {
+        debug!("The device was suspended, checking the connection.");
+        if let Some(data) = state.ping_tracker.check() {
+            state.ping_pending = Some(data);
+        }
+    }
+
     /// Handles an inbox message while connected, in [`Self::run_connected`] or while a send is
     /// in flight in [`Self::run_sending`].
     ///
@@ -1047,19 +1064,15 @@ impl ActiveRelayActor {
                         .set_status(&self.url, RelayConnectionState::Connected);
                 }
             }
-            ActiveRelayMessage::CheckConnection { local_ips } => {
-                // A suspension's work is on a dial or a backoff: a connection proves itself.
-                self.take_suspension();
-                match local_addr {
-                    Some(addr) if local_ips.contains(&addr.ip()) => {
-                        if let Some(data) = state.ping_tracker.check() {
-                            state.ping_pending = Some(data);
-                        }
+            ActiveRelayMessage::CheckConnection { local_ips } => match local_addr {
+                Some(addr) if local_ips.contains(&addr.ip()) => {
+                    if let Some(data) = state.ping_tracker.check() {
+                        state.ping_pending = Some(data);
                     }
-                    Some(_) => return Err(e!(RunError::LocalIpInvalid)),
-                    None => return Err(e!(RunError::LocalAddrMissing)),
                 }
-            }
+                Some(_) => return Err(e!(RunError::LocalIpInvalid)),
+                None => return Err(e!(RunError::LocalAddrMissing)),
+            },
             #[cfg(test)]
             ActiveRelayMessage::GetLocalAddr(sender) => {
                 sender.send(local_addr).ok();
@@ -1129,6 +1142,9 @@ impl ActiveRelayActor {
                 }
                 _ = state.ping_tracker.timeout() => {
                     break Err(e!(RunError::PingTimeout));
+                }
+                Ok(()) = self.suspended.changed() => {
+                    Self::check_after_suspension(state);
                 }
                 msg = self.inbox.recv() => {
                     let Some(msg) = msg else {
@@ -1247,7 +1263,7 @@ pub(crate) struct Config {
     pub my_relay: HomeRelayWatch,
     /// Relays whose connection failed before it was established, shared with net_report.
     pub upgrade_failures: RelayUpgradeFailures,
-    /// The suspensions the caller reported, shared with the network change sender.
+    /// The suspensions the caller reported, which every relay actor watches.
     pub suspensions: Suspensions,
     pub secret_key: SecretKey,
     #[cfg(not(wasm_browser))]
@@ -3380,12 +3396,12 @@ mod tests {
         Ok(())
     }
 
-    /// A check after a suspension restarts the dial a check started a second earlier on the same
-    /// interfaces, which a plain check leaves alone: the suspension may have killed its socket.
+    /// A suspension restarts the dial a check started a second earlier on the same interfaces,
+    /// which a plain check leaves alone: the suspension may have killed its socket. No check
+    /// comes with it.
     #[tokio::test]
     #[traced_test]
-    async fn a_check_after_a_suspension_restarts_the_dial_a_check_started_on_the_same_interfaces()
-    -> Result {
+    async fn a_suspension_restarts_the_dial_a_check_started_on_the_same_interfaces() -> Result {
         use std::sync::atomic::Ordering;
 
         use super::RelayConnectionState;
@@ -3393,8 +3409,9 @@ mod tests {
         let (_relay_map, _relay_url, server) = test_utils::run_relay_server().await?;
         let target = server.https_addr().expect("configured");
         let (url, flows, _proxy) = slow_proxy(target, Duration::ZERO, 2).await;
-        let (actor, channels) = test_actor(url.clone(), RelayMap::empty());
-        let suspensions = actor.suspensions.clone();
+        let (mut actor, channels) = test_actor(url.clone(), RelayMap::empty());
+        let suspensions = super::Suspensions::default();
+        actor.suspended = suspensions.watch();
         let home = actor.my_relay.clone();
         home.set(url.clone(), RelayConnectionState::Connecting);
         let _actor = AbortOnDropHandle::new(tokio::spawn(actor.run()));
@@ -3423,10 +3440,9 @@ mod tests {
             "a plain check leaves the dial a check started alone"
         );
         suspensions.note();
-        check_loopback(&channels).await;
         flows_reach(3, Duration::from_secs(1))
             .await
-            .std_context("the check after a suspension left the dial alone")?;
+            .std_context("the suspension left the dial alone")?;
         tokio::time::timeout(Duration::from_secs(3), async {
             while !home.get().is_some_and(|status| status.is_connected()) {
                 tokio::time::sleep(Duration::from_millis(5)).await;
@@ -3676,6 +3692,71 @@ mod tests {
         .std_context("no redial within 3s of the check: it waited for the blocked send")?;
         info!("redialled {:?} after the check", started.elapsed());
         Ok(())
+    }
+
+    /// A suspension, with no check, checks a connection's socket: one gone silent redials within
+    /// a check's deadline, not at the periodic ping's.
+    #[tokio::test]
+    #[traced_test]
+    async fn a_suspension_redials_a_connection_whose_socket_went_silent() -> Result {
+        use std::sync::atomic::Ordering;
+
+        use super::RelayConnectionState;
+
+        let (_relay_map, _relay_url, server) = test_utils::run_relay_server().await?;
+        let target = server.https_addr().expect("configured");
+        let freeze = Arc::new(AtomicBool::new(false));
+        let (url, flows, _proxy) = freezing_proxy(target, freeze.clone()).await;
+        let (mut actor, _channels) = test_actor(url.clone(), RelayMap::empty());
+        let suspensions = super::Suspensions::default();
+        actor.suspended = suspensions.watch();
+        let home = actor.my_relay.clone();
+        home.set(url.clone(), RelayConnectionState::Connecting);
+        let _actor = AbortOnDropHandle::new(tokio::spawn(actor.run()));
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !home.get().is_some_and(|status| status.is_connected()) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .std_context("not connected")?;
+        // Let the first ping, sent on connecting, get its pong, so none is outstanding.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        freeze.store(true, Ordering::SeqCst);
+        let started = std::time::Instant::now();
+        suspensions.note();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while flows.load(Ordering::SeqCst) < 2 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .std_context("no redial within 3s of the suspension")?;
+        info!("redialled {:?} after the suspension", started.elapsed());
+        Ok(())
+    }
+
+    /// A suspension, with no check, ends a backoff.
+    #[tokio::test]
+    #[traced_test]
+    async fn a_suspension_ends_a_backoff() {
+        tokio::time::pause();
+        let (mut actor, _channels) = undialable_actor();
+        let suspensions = super::Suspensions::default();
+        actor.suspended = suspensions.watch();
+        let note = async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            suspensions.note();
+        };
+        let started = tokio::time::Instant::now();
+        let (keep, ()) = tokio::join!(actor.sleep_backoff(Duration::from_secs(10)), note);
+        assert!(
+            keep && started.elapsed() < Duration::from_secs(1),
+            "the suspension left the backoff to run for {:?}",
+            started.elapsed()
+        );
     }
 
     /// Without any check, a write blocked on a relay socket gone silent ends the connection at

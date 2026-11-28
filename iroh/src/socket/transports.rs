@@ -37,7 +37,7 @@ pub(crate) use self::ip::Config as IpConfig;
 use self::ip::{IpNetworkChangeSender, IpTransports, IpTransportsSender};
 pub(crate) use self::relay::{
     HomeRelayWatch, RelayActorConfig, RelayConnectionFailure, RelayConnectionState, RelayTransport,
-    RelayUpgradeFailures,
+    RelayUpgradeFailures, Suspensions,
 };
 
 /// How many times all transports may error on `poll_recv` before we give up.
@@ -520,9 +520,9 @@ impl NetworkChangeSender {
     /// Triggers an immediate relay connection health check after a network change.
     ///
     /// Uses RTT-based timeout for faster detection of broken connections.
-    pub(crate) fn check_relay_connection(&self, after_suspension: bool) {
+    pub(crate) fn check_relay_connection(&self) {
         for relay in &self.relay {
-            relay.check_connection_after_network_change(after_suspension);
+            relay.check_connection_after_network_change();
         }
     }
 

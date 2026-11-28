@@ -23,9 +23,9 @@ mod actor;
 
 pub(crate) use self::actor::{
     Config as RelayActorConfig, HomeRelayWatch, RelayConnectionFailure, RelayConnectionState,
-    RelayUpgradeFailures,
+    RelayUpgradeFailures, Suspensions,
 };
-use self::actor::{RelayActor, RelayActorMessage, RelayRecvDatagram, RelaySendItem, Suspensions};
+use self::actor::{RelayActor, RelayActorMessage, RelayRecvDatagram, RelaySendItem};
 
 type RelayAddrWatcher =
     n0_watcher::Map<n0_watcher::Direct<Option<RelayStatus>>, Option<(RelayUrl, EndpointId)>>;
@@ -42,7 +42,6 @@ pub(crate) struct RelayTransport {
     _actor_handle: AbortOnDropHandle<()>,
     my_relay: HomeRelayWatch,
     my_endpoint_id: EndpointId,
-    suspensions: Suspensions,
 }
 
 impl std::fmt::Display for RelayTransport {
@@ -61,7 +60,6 @@ impl RelayTransport {
 
         let my_endpoint_id = config.secret_key.public();
         let my_relay = config.my_relay.clone();
-        let suspensions = config.suspensions.clone();
 
         let relay_actor = RelayActor::new(config, relay_datagram_recv_tx, cancel_token);
 
@@ -82,7 +80,6 @@ impl RelayTransport {
             _actor_handle: actor_handle,
             my_relay,
             my_endpoint_id,
-            suspensions,
         }
     }
 
@@ -230,7 +227,6 @@ impl RelayTransport {
     pub(super) fn create_network_change_sender(&self) -> RelayNetworkChangeSender {
         RelayNetworkChangeSender {
             sender: self.actor_sender.clone(),
-            suspensions: self.suspensions.clone(),
         }
     }
 
@@ -260,7 +256,6 @@ impl RelayTransport {
 #[derive(Debug)]
 pub(super) struct RelayNetworkChangeSender {
     sender: mpsc::Sender<RelayActorMessage>,
-    suspensions: Suspensions,
 }
 
 impl RelayNetworkChangeSender {
@@ -270,15 +265,8 @@ impl RelayNetworkChangeSender {
         });
     }
 
-    /// Triggers an immediate health check on relay connections after a network change, after
-    /// a suspension of the device if `after_suspension`.
-    ///
-    /// The suspension is noted before the check is sent, so a check this drops on a full
-    /// mailbox does not lose it: the next check each relay actor handles takes it in.
-    pub(super) fn check_connection_after_network_change(&self, after_suspension: bool) {
-        if after_suspension {
-            self.suspensions.note();
-        }
+    /// Triggers an immediate health check on relay connections after a network change.
+    pub(super) fn check_connection_after_network_change(&self) {
         self.send_relay_actor(RelayActorMessage::CheckConnectionAfterNetworkChange);
     }
 
@@ -456,10 +444,17 @@ mod tests {
     /// Builds a [`RelayTransport`] that never actually dials a relay (its home
     /// relay watcher is left unset), just so we get a real `poll_recv` to exercise.
     fn test_relay_transport() -> (RelayTransport, mpsc::Sender<RelayRecvDatagram>) {
+        test_relay_transport_noting(Default::default())
+    }
+
+    /// [`test_relay_transport`], whose relay actors watch `suspensions`.
+    fn test_relay_transport_noting(
+        suspensions: Suspensions,
+    ) -> (RelayTransport, mpsc::Sender<RelayRecvDatagram>) {
         let config = RelayActorConfig {
             my_relay: HomeRelayWatch::default(),
             upgrade_failures: Default::default(),
-            suspensions: Default::default(),
+            suspensions,
             secret_key: SecretKey::from_bytes(&[7u8; 32]),
             dns_resolver: DnsResolver::new(),
             proxy_url: None,
@@ -613,13 +608,12 @@ mod tests {
         }
     }
 
-    /// A check after a suspension that a full relay actor mailbox drops is not lost: the next
-    /// check a relay actor handles takes the suspension in, so the dial a plain check started a
-    /// moment ago on the same interfaces is restarted, which the plain checks ahead of it in the
-    /// mailbox leave alone.
+    /// A suspension reaches the relay actors past a full mailbox, with no check after it: a
+    /// mailbox full of retries, which a dial ignores, and no later network change; the dial a
+    /// check started a moment ago on the same interfaces is restarted.
     #[tokio::test]
     #[n0_tracing_test::traced_test]
-    async fn a_suspension_whose_check_a_full_mailbox_drops_still_restarts_a_check_started_dial() {
+    async fn a_suspension_past_a_mailbox_full_of_retries_restarts_a_check_started_dial() {
         // A relay that accepts every flow and never answers it: each dial stays in flight.
         let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
             .await
@@ -647,7 +641,8 @@ mod tests {
             })
         };
 
-        let (transport, _recv) = test_relay_transport();
+        let suspensions = Suspensions::default();
+        let (transport, _recv) = test_relay_transport_noting(suspensions.clone());
         let network_changes = transport.create_network_change_sender();
         // A datagram for a peer on that relay starts its actor, which dials.
         transport
@@ -662,23 +657,23 @@ mod tests {
         flows_reach(1, Duration::from_secs(2))
             .await
             .expect("no first dial");
-        network_changes.check_connection_after_network_change(false);
+        network_changes.check_connection_after_network_change();
         flows_reach(2, Duration::from_secs(2))
             .await
             .expect("the check did not restart the first dial");
 
-        // Checks faster than the relay actor takes them, until its mailbox is full, then the
-        // check after a suspension, which the full mailbox drops.
+        // Retries of that relay faster than the relay actor takes them, until its mailbox is
+        // full, then the suspension, and nothing after it.
         for _ in 0..300 {
-            network_changes.check_connection_after_network_change(false);
+            network_changes.retry(&url);
         }
-        network_changes.check_connection_after_network_change(true);
         assert!(logs_contain(
             "dropping message for relay actor, channel is full"
         ));
+        suspensions.note();
         flows_reach(3, Duration::from_secs(3))
             .await
-            .expect("the dropped suspension left the check-started dial alone");
+            .expect("the suspension left the check-started dial alone");
     }
 
     /// A retry of a relay that fails reaches its actor only: it dials the failing relay once,

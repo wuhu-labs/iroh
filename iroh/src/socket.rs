@@ -80,6 +80,7 @@ use crate::{
         remote_map::{DialAttempt, MappedAddrs, PathSelector, PathStateReceiver, RemoteInfo},
         transports::{
             HomeRelayWatch, HomeRelayWatcher, RelayConnectionState, RelayUpgradeFailures,
+            Suspensions,
         },
     },
     tls::{
@@ -363,6 +364,8 @@ pub(crate) struct Socket {
     home_relay_watch: HomeRelayWatcher,
     /// Relays whose latest connection failed before it was established.
     upgrade_failures: RelayUpgradeFailures,
+    /// The suspensions of the device the caller reported, which every relay actor watches.
+    suspensions: Suspensions,
     /// Currently bound IP addresses of all sockets
     #[cfg(not(wasm_browser))]
     ip_bind_addrs: Vec<SocketAddr>,
@@ -953,11 +956,12 @@ impl EndpointInner {
 
         let ipv6_reported = Arc::new(AtomicBool::new(false));
         let upgrade_failures = RelayUpgradeFailures::default();
+        let suspensions = Suspensions::default();
 
         let relay_actor_config = RelayActorConfig {
             my_relay: HomeRelayWatch::default(),
             upgrade_failures: upgrade_failures.clone(),
-            suspensions: Default::default(),
+            suspensions: suspensions.clone(),
             secret_key: secret_key.clone(),
             #[cfg(not(wasm_browser))]
             dns_resolver: dns_resolver.clone(),
@@ -1038,6 +1042,7 @@ impl EndpointInner {
             local_addrs_watch: transports.local_addrs_watch(),
             home_relay_watch,
             upgrade_failures: upgrade_failures.clone(),
+            suspensions,
             #[cfg(not(wasm_browser))]
             ip_bind_addrs: transports.ip_bind_addrs(),
             tls_config: tls_config.clone(),
@@ -1323,13 +1328,18 @@ impl EndpointInner {
         removed
     }
 
-    /// Call to notify the system of potential network changes, after a suspension of the
-    /// device if `after_suspension`.
-    pub(crate) async fn network_change(&self, after_suspension: bool) {
+    /// Call to notify the system of potential network changes.
+    pub(crate) async fn network_change(&self) {
         self.actor_sender
-            .send(ActorMessage::NetworkChange { after_suspension })
+            .send(ActorMessage::NetworkChange)
             .await
             .ok();
+    }
+
+    /// Notes a suspension of the device the caller reported: every relay actor sees it at once,
+    /// whatever its mailbox holds.
+    pub(crate) fn note_suspension(&self) {
+        self.suspensions.note();
     }
 
     /// Asks the relay actor of `url`, if there is one, to end a backoff after failed
@@ -1461,9 +1471,7 @@ impl EndpointInner {
 #[derive(derive_more::Debug)]
 #[allow(clippy::enum_variant_names)]
 enum ActorMessage {
-    NetworkChange {
-        after_suspension: bool,
-    },
+    NetworkChange,
     RetryRelay(RelayUrl),
     RelayMapChange,
     #[debug("ResolveRemote(..)")]
@@ -1763,7 +1771,7 @@ impl Actor {
             if let Err(err) = self.transports_network_change.rebind() {
                 warn!("failed to rebind transports: {err:?}");
             }
-            self.transports_network_change.check_relay_connection(false);
+            self.transports_network_change.check_relay_connection();
 
             #[cfg(not(wasm_browser))]
             self.sock.dns_resolver.reset();
@@ -1887,11 +1895,10 @@ impl Actor {
     /// Returns `true` if it was a shutdown.
     async fn handle_actor_message(&mut self, msg: ActorMessage) {
         match msg {
-            ActorMessage::NetworkChange { after_suspension } => {
+            ActorMessage::NetworkChange => {
                 // The interfaces may show no change while the relay socket went silent (a phone
                 // waking on the same Wi-Fi): the relays prove themselves either way.
-                self.transports_network_change
-                    .check_relay_connection(after_suspension);
+                self.transports_network_change.check_relay_connection();
                 self.network_monitor.network_change().await.ok();
             }
             ActorMessage::RetryRelay(url) => {
