@@ -1702,15 +1702,11 @@ impl RelayActor {
         // ActiveRelayActor.  We can not process further datagrams during this time.
         let mut datagram_send_fut = std::pin::pin!(MaybeFuture::None);
 
-        // The relay actors start in the loop: the first dial of each has a read before it.
-        if self
-            .cancel_token
-            .run_until_cancelled(self.config.interfaces.read())
-            .await
-            .is_none()
-        {
-            return;
-        }
+        // A first read of the interfaces runs beside the loop, so a hung one stalls no dial.
+        let interfaces = self.config.interfaces.clone();
+        let mut first_read = std::pin::pin!(MaybeFuture::Some(async move {
+            interfaces.read().await;
+        }));
 
         loop {
             tokio::select! {
@@ -1747,6 +1743,9 @@ impl RelayActor {
                 // Only poll this future if it is in use.
                 _ = &mut datagram_send_fut, if datagram_send_fut.is_some() => {
                     datagram_send_fut.as_mut().set_none();
+                }
+                _ = &mut first_read, if first_read.is_some() => {
+                    first_read.as_mut().set_none();
                 }
             }
         }
