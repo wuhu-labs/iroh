@@ -79,9 +79,14 @@ const MAX_DATAGRAM_SEND_TASKS: usize = 16;
 
 /// How long the addresses a dial named keep getting the remote's packets beside the selected
 /// path: as long as a handshake can take, the default QUIC idle timeout.
+///
+/// Measured on the transport's monotonic clock: where that clock stops while the device sleeps
+/// (Apple), addresses named before a sleep stay live after the wake for what was left of their
+/// 30 s, so the first packets after a wake can still go to them too.
 const DIAL_ADDRS_TTL: Duration = Duration::from_secs(30);
 
-/// At most this many addresses from recent dials are kept, the most recently named.
+/// At most this many IP and custom addresses from recent dials are kept, the most recently
+/// named. Relay addresses are not counted: each one a dial named keeps its TTL.
 const MAX_DIAL_ADDRS: usize = 16;
 
 /// A stream of events from all paths for all connections.
@@ -806,6 +811,11 @@ impl RemoteStateActor {
 /// Dials of one remote overlap, and their packets all go to the same mapped address: a dial
 /// naming stale addresses must not take away the addresses of a dial still in its handshake.
 /// So every dial's addresses are kept for [`DIAL_ADDRS_TTL`] after a dial last named them.
+///
+/// Only IP and custom addresses are capped, at [`MAX_DIAL_ADDRS`]: a dial's relay address is
+/// often the only one that reaches the remote, and newer dials naming many addresses must not
+/// push it out while that dial is in its handshake. Relay addresses need no cap: sending to one
+/// goes through that relay's actor, which the dial naming it started anyway.
 #[derive(Debug, Default)]
 struct DialAddrs {
     named: Vec<(transports::Addr, Instant)>,
@@ -822,9 +832,20 @@ impl DialAddrs {
         }
         self.named
             .retain(|(_, when)| now.saturating_duration_since(*when) < DIAL_ADDRS_TTL);
-        if self.named.len() > MAX_DIAL_ADDRS {
+        let capped = |addr: &transports::Addr| !matches!(addr, transports::Addr::Relay(..));
+        let mut over = self.named.iter().filter(|(addr, _)| capped(addr)).count();
+        if over > MAX_DIAL_ADDRS {
             self.named.sort_by_key(|(_, when)| std::cmp::Reverse(*when));
-            self.named.truncate(MAX_DIAL_ADDRS);
+            // Newest first: the oldest capped addresses are the last ones; drop from the end.
+            for i in (0..self.named.len()).rev() {
+                if over == MAX_DIAL_ADDRS {
+                    break;
+                }
+                if capped(&self.named[i].0) {
+                    self.named.remove(i);
+                    over -= 1;
+                }
+            }
         }
     }
 
@@ -1661,20 +1682,58 @@ mod tests {
         );
         assert!(live(&addrs, t + 20 * second + DIAL_ADDRS_TTL).is_empty());
 
+        let ip = |n: usize| transports::Addr::Ip(([10, 0, 0, n as u8], 1).into());
         let mut addrs = DialAddrs::default();
         for n in 0..MAX_DIAL_ADDRS + 4 {
-            addrs.named(
-                t + n as u32 * Duration::from_millis(1),
-                [relay(&format!("r{n}"))].into_iter(),
-            );
+            addrs.named(t + n as u32 * Duration::from_millis(1), [ip(n)].into_iter());
         }
         let kept = live(&addrs, t + second);
         assert_eq!(kept.len(), MAX_DIAL_ADDRS);
+        assert!(kept.contains(&ip(MAX_DIAL_ADDRS + 3)), "keeps the newest");
+        assert!(!kept.contains(&ip(0)), "drops the oldest");
+    }
+
+    /// A dial in its handshake keeps its relay address however many addresses newer dials name:
+    /// the cap drops the oldest IP addresses, never a relay address within its TTL.
+    #[test]
+    fn a_dials_relay_address_outlives_newer_dials_filling_the_cap() {
+        let peer = iroh_base::SecretKey::from_bytes(&[1; 32]).public();
+        let relay = |name: &str| {
+            transports::Addr::Relay(format!("https://{name}.example").parse().unwrap(), peer)
+        };
+        let ip = |n: usize| transports::Addr::Ip(([10, 0, 0, n as u8], 1).into());
+        let t = Instant::now();
+        let ms = Duration::from_millis(1);
+
+        let mut addrs = DialAddrs::default();
+        // The dial in its handshake: relay B and one of the remote's IP addresses.
+        addrs.named(t, [relay("b"), ip(200)].into_iter());
+        // A newer dial names twice the cap of other candidates, relays and IP addresses.
+        let others = (0..MAX_DIAL_ADDRS)
+            .flat_map(|n| [relay(&format!("r{n}")), ip(n)])
+            .collect::<Vec<_>>();
+        addrs.named(t + ms, others.into_iter());
+
+        let kept = addrs.live(t + 2 * ms).cloned().collect::<Vec<_>>();
         assert!(
-            kept.contains(&relay(&format!("r{}", MAX_DIAL_ADDRS + 3))),
-            "keeps the newest"
+            kept.contains(&relay("b")),
+            "the first dial keeps B: {kept:?}"
         );
-        assert!(!kept.contains(&relay("r0")), "drops the oldest");
+        for n in 0..MAX_DIAL_ADDRS {
+            assert!(kept.contains(&relay(&format!("r{n}"))));
+        }
+        let ips = kept
+            .iter()
+            .filter(|addr| matches!(addr, transports::Addr::Ip(_)))
+            .count();
+        assert_eq!(ips, MAX_DIAL_ADDRS, "IP addresses stay capped");
+        assert!(!kept.contains(&ip(200)), "the oldest IP address is dropped");
+        assert!(
+            addrs
+                .live(t + DIAL_ADDRS_TTL)
+                .all(|addr| *addr != relay("b")),
+            "B's TTL still runs out"
+        );
     }
 
     #[tokio::test]
