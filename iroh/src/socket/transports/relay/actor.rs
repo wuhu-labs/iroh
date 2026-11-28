@@ -51,7 +51,7 @@ use n0_error::{AnyError, e, stack_error};
 use n0_future::{
     FuturesUnorderedBounded, MaybeFuture, SinkExt, StreamExt,
     task::{JoinError, JoinSet},
-    time::{self, Duration, Instant, MissedTickBehavior},
+    time::{self, Duration, Instant, MissedTickBehavior, SystemTime},
 };
 use n0_watcher::Watchable;
 use netwatch::interfaces;
@@ -94,6 +94,13 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 ///
 /// This value is set to 3 times the QUIC initial Probe Timeout (PTO).
 const UNDELIVERABLE_DATAGRAM_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// How long a dial a connection check started is left alone by later checks that find the
+/// same interfaces.
+///
+/// Apps report network changes every few seconds; restarting the dial at each one would keep
+/// a relay whose handshake takes longer than that from ever connecting.
+const DIAL_CHECK_WINDOW: Duration = Duration::from_secs(5);
 
 /// Timeout for closing the relay connection gracefully.
 ///
@@ -162,6 +169,53 @@ struct ActiveRelayActor {
     stop_token: CancellationToken,
     metrics: Arc<SocketMetrics>,
     my_relay: HomeRelayWatch,
+    /// Which check, if any, started the dial in flight.
+    dial_checks: DialChecks,
+}
+
+/// Remembers the connection check that started the dial in flight, so later checks on the same
+/// network leave that dial to finish.
+///
+/// Its age is wall-clock time: a monotonic clock may stop while the device sleeps, and a dial
+/// started before a sleep has to be restarted by the first check after it.
+#[derive(Debug, Default)]
+struct DialChecks {
+    /// When the check that started the dial in flight ran, and the interfaces it found, sorted.
+    started_by: Option<(SystemTime, Vec<IpAddr>)>,
+}
+
+impl DialChecks {
+    /// A dial starts that no check asked for: the next check restarts it.
+    fn dial_started(&mut self) {
+        self.started_by = None;
+    }
+
+    /// A check at `now` that found `local_ips` starts a dial.
+    fn check_started_dial(&mut self, now: SystemTime, mut local_ips: Vec<IpAddr>) {
+        local_ips.sort();
+        local_ips.dedup();
+        self.started_by = Some((now, local_ips));
+    }
+
+    /// Whether a check at `now` that found `local_ips` restarts the dial in flight, which it
+    /// then records as having started.
+    ///
+    /// It leaves the dial alone only if a check started that dial less than
+    /// [`DIAL_CHECK_WINDOW`] ago and found the same interfaces.
+    fn restarts(&mut self, now: SystemTime, mut local_ips: Vec<IpAddr>) -> bool {
+        local_ips.sort();
+        local_ips.dedup();
+        if let Some((started, ips)) = &self.started_by {
+            let young = now
+                .duration_since(*started)
+                .is_ok_and(|age| age < DIAL_CHECK_WINDOW);
+            if young && *ips == local_ips {
+                return false;
+            }
+        }
+        self.started_by = Some((now, local_ips));
+        true
+    }
 }
 
 #[derive(Debug)]
@@ -296,6 +350,7 @@ impl ActiveRelayActor {
             stop_token,
             metrics,
             my_relay,
+            dial_checks: DialChecks::default(),
         }
     }
 
@@ -335,6 +390,8 @@ impl ActiveRelayActor {
 
         while let Err(err) = self.run_once().await {
             debug!("{err:#}");
+            // The next dial starts without a check, unless a check ends the backoff below.
+            self.dial_checks.dial_started();
             let was_established = matches!(err, RelayConnectionError::Established { .. });
             let failed_check = matches!(err, RelayConnectionError::Check { .. });
             let last_failure = Some(Arc::new(RelayConnectionFailure::new(err)));
@@ -405,8 +462,9 @@ impl ActiveRelayActor {
                         debug!("Inbox closed, shutdown.");
                         return false;
                     };
-                    if self.handle_msg_while_disconnected(msg) {
+                    if let Some(local_ips) = self.handle_msg_while_disconnected(msg) {
                         debug!("Network changed, ending backoff.");
+                        self.dial_checks.check_started_dial(SystemTime::now(), local_ips);
                         return true;
                     }
                 }
@@ -421,15 +479,16 @@ impl ActiveRelayActor {
 
     /// Handles an inbox message while not connected to the relay server.
     ///
-    /// Returns `true` for a [`ActiveRelayMessage::CheckConnection`]: the network changed, so
-    /// a dial in flight may be stuck on a dead socket and a backoff delay is stale; the caller
-    /// starts a new dial at once instead of waiting out [`CONNECT_TIMEOUT`] or the delay.
-    fn handle_msg_while_disconnected(&mut self, msg: ActiveRelayMessage) -> bool {
+    /// Returns the local IPs of a [`ActiveRelayMessage::CheckConnection`]: the network changed,
+    /// so a dial in flight may be stuck on a dead socket and a backoff delay is stale; the caller
+    /// starts a new dial at once instead of waiting out [`CONNECT_TIMEOUT`] or the delay, unless
+    /// [`DialChecks::restarts`] leaves a dial a check started alone.
+    fn handle_msg_while_disconnected(&mut self, msg: ActiveRelayMessage) -> Option<Vec<IpAddr>> {
         match msg {
             ActiveRelayMessage::SetHomeRelay(is_home) => {
                 self.set_home_relay(is_home);
             }
-            ActiveRelayMessage::CheckConnection { .. } => return true,
+            ActiveRelayMessage::CheckConnection { local_ips } => return Some(local_ips),
             #[cfg(test)]
             ActiveRelayMessage::GetLocalAddr(sender) => {
                 sender.send(None).ok();
@@ -439,7 +498,7 @@ impl ActiveRelayActor {
                 drop(sender);
             }
         }
-        false
+        None
     }
 
     fn build_backoff() -> impl Backoff {
@@ -549,9 +608,13 @@ impl ActiveRelayActor {
                         debug!("Inbox closed, shutdown.");
                         break None;
                     };
-                    if self.handle_msg_while_disconnected(msg) {
-                        debug!("Network changed, restarting dial.");
-                        dialing_fut.set(self.dial_relay());
+                    if let Some(local_ips) = self.handle_msg_while_disconnected(msg) {
+                        if self.dial_checks.restarts(SystemTime::now(), local_ips) {
+                            debug!("Network changed, restarting dial.");
+                            dialing_fut.set(self.dial_relay());
+                        } else {
+                            debug!("Same network as the check that started this dial, letting it finish.");
+                        }
                     }
                 }
                 _ = send_datagram_flush.tick() => {
@@ -2624,6 +2687,230 @@ mod tests {
         .std_context("no redial within 3s of the check: the deadline waited out the backoff")?;
         info!("redialled {:?} after the check", started.elapsed());
         Ok(())
+    }
+
+    /// A TCP forwarder to `target` that holds each chunk the relay sends for `delay` before
+    /// passing it on, in order, and stalls its first `stalled` flows: they are accepted and never
+    /// answered. Returns its URL and a count of the flows it accepted.
+    async fn slow_proxy(
+        target: std::net::SocketAddr,
+        delay: Duration,
+        stalled: usize,
+    ) -> (
+        RelayUrl,
+        Arc<std::sync::atomic::AtomicUsize>,
+        AbortOnDropHandle<()>,
+    ) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind proxy");
+        let url = format!("https://{}", listener.local_addr().unwrap())
+            .parse()
+            .unwrap();
+        let flows = Arc::new(AtomicUsize::new(0));
+        let counter = flows.clone();
+        let task = tokio::spawn(async move {
+            let mut held = Vec::new();
+            loop {
+                let (client, _) = listener.accept().await.expect("accept");
+                if counter.fetch_add(1, Ordering::SeqCst) < stalled {
+                    held.push(client);
+                    continue;
+                }
+                let relay = tokio::net::TcpStream::connect(target).await.expect("relay");
+                let (mut client_read, mut client_write) = client.into_split();
+                let (mut relay_read, mut relay_write) = relay.into_split();
+                tokio::spawn(async move {
+                    tokio::io::copy(&mut client_read, &mut relay_write)
+                        .await
+                        .ok();
+                });
+                let (chunks_tx, mut chunks) = mpsc::unbounded_channel();
+                tokio::spawn(async move {
+                    let mut chunk = vec![0u8; 16 * 1024];
+                    loop {
+                        match relay_read.read(&mut chunk).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => {
+                                let due = tokio::time::Instant::now() + delay;
+                                if chunks_tx.send((due, chunk[..n].to_vec())).is_err() {
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                });
+                tokio::spawn(async move {
+                    while let Some((due, bytes)) = chunks.recv().await {
+                        tokio::time::sleep_until(due).await;
+                        if client_write.write_all(&bytes).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        (url, flows, AbortOnDropHandle::new(task))
+    }
+
+    /// Checks on unchanged interfaces, faster than a slow relay handshake completes, leave the
+    /// dial a check started alone, so it completes.
+    #[tokio::test]
+    #[traced_test]
+    async fn checks_every_300ms_on_unchanged_interfaces_let_a_slow_handshake_complete() -> Result {
+        use std::sync::atomic::Ordering;
+
+        use super::RelayConnectionState;
+
+        let (_relay_map, _relay_url, server) = test_utils::run_relay_server().await?;
+        let target = server.https_addr().expect("configured");
+        let (url, flows, _proxy) = slow_proxy(target, Duration::from_millis(400), 0).await;
+        let (actor, channels) = test_actor(url.clone(), RelayMap::empty());
+        let home = actor.my_relay.clone();
+        home.set(url.clone(), RelayConnectionState::Connecting);
+        let _actor = AbortOnDropHandle::new(tokio::spawn(actor.run()));
+
+        let started = std::time::Instant::now();
+        tokio::time::timeout(Duration::from_secs(4), async {
+            while !home.get().is_some_and(|status| status.is_connected()) {
+                channels
+                    .inbox
+                    .send(ActiveRelayMessage::CheckConnection {
+                        local_ips: vec![std::net::Ipv4Addr::LOCALHOST.into()],
+                    })
+                    .await
+                    .ok();
+                tokio::time::sleep(Duration::from_millis(300)).await;
+            }
+        })
+        .await
+        .std_context("a slow handshake never completed under checks every 300ms")?;
+        info!(
+            "connected after {:?} and {} dials",
+            started.elapsed(),
+            flows.load(Ordering::SeqCst)
+        );
+        assert!(
+            flows.load(Ordering::SeqCst) <= 2,
+            "the first check restarts the first dial only"
+        );
+        Ok(())
+    }
+
+    /// A check that finds other interfaces than the check before it restarts the dial that check
+    /// started: that dial may sit on the interface that went away.
+    #[tokio::test]
+    #[traced_test]
+    async fn a_check_after_an_interface_change_restarts_the_dial_a_check_started() -> Result {
+        use std::sync::atomic::Ordering;
+
+        use super::RelayConnectionState;
+
+        let (_relay_map, _relay_url, server) = test_utils::run_relay_server().await?;
+        let target = server.https_addr().expect("configured");
+        let (url, flows, _proxy) = slow_proxy(target, Duration::ZERO, 2).await;
+        let (actor, channels) = test_actor(url.clone(), RelayMap::empty());
+        let home = actor.my_relay.clone();
+        home.set(url.clone(), RelayConnectionState::Connecting);
+        let _actor = AbortOnDropHandle::new(tokio::spawn(actor.run()));
+        let check = |ip: std::net::Ipv4Addr| ActiveRelayMessage::CheckConnection {
+            local_ips: vec![ip.into()],
+        };
+        let flow = async |n: usize| {
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while flows.load(Ordering::SeqCst) < n {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+        };
+
+        flow(1).await.std_context("no first dial")?;
+        channels
+            .inbox
+            .send(check([192, 168, 1, 2].into()))
+            .await
+            .ok();
+        flow(2)
+            .await
+            .std_context("the first check left the first dial alone")?;
+        channels.inbox.send(check([10, 0, 0, 2].into())).await.ok();
+        flow(3)
+            .await
+            .std_context("a check on other interfaces left the dial alone")?;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !home.get().is_some_and(|status| status.is_connected()) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .std_context("the third dial did not connect")?;
+        Ok(())
+    }
+
+    /// A check leaves a dial alone only if a check started it on the same interfaces less than
+    /// [`DIAL_CHECK_WINDOW`] of wall-clock time ago.
+    #[test]
+    fn a_check_restarts_a_dial_unless_a_recent_check_on_the_same_interfaces_started_it() {
+        use super::{DIAL_CHECK_WINDOW, DialChecks, SystemTime};
+
+        let wifi: Vec<std::net::IpAddr> = vec![
+            std::net::Ipv4Addr::new(192, 168, 1, 2).into(),
+            "2001:db8::2".parse().unwrap(),
+        ];
+        let cell: Vec<std::net::IpAddr> = vec![std::net::Ipv4Addr::new(10, 0, 0, 2).into()];
+        let t = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        let second = Duration::from_secs(1);
+
+        let mut checks = DialChecks::default();
+        assert!(checks.restarts(t, wifi.clone()), "a dial no check started");
+        assert!(
+            !checks.restarts(t + second, wifi.clone()),
+            "same interfaces, 1 s later"
+        );
+        let mut reordered = wifi.clone();
+        reordered.reverse();
+        assert!(
+            !checks.restarts(t + 3 * second, reordered),
+            "same interfaces in another order"
+        );
+        assert!(
+            checks.restarts(t + DIAL_CHECK_WINDOW, wifi.clone()),
+            "the window ends {DIAL_CHECK_WINDOW:?} after the check that started the dial"
+        );
+        assert!(
+            checks.restarts(t + 6 * second, cell.clone()),
+            "other interfaces"
+        );
+        assert!(
+            checks.restarts(t + 7 * second, wifi.clone()),
+            "back on the first interfaces"
+        );
+
+        // A device that slept 10 minutes: a monotonic clock may have stood still, this does not.
+        assert!(
+            checks.restarts(t + 600 * second, wifi.clone()),
+            "after a sleep"
+        );
+        // A wall clock set back.
+        assert!(checks.restarts(t, wifi.clone()), "a clock set back");
+
+        checks.dial_started();
+        assert!(
+            checks.restarts(t + second, wifi.clone()),
+            "a dial no check started, again"
+        );
+
+        let mut checks = DialChecks::default();
+        checks.check_started_dial(t, wifi.clone());
+        assert!(
+            !checks.restarts(t + second, wifi),
+            "a dial a check started by ending a backoff"
+        );
     }
 
     #[test]
