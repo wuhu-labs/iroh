@@ -4623,7 +4623,10 @@ mod tests {
         })
         .await
         .std_context("home not on the relay that answers within 6s")?;
-        info!("home on the relay that answers after {:?}", started.elapsed());
+        info!(
+            "home on the relay that answers after {:?}",
+            started.elapsed()
+        );
         assert!(
             flows_a.load(Ordering::SeqCst) >= 1,
             "the silent relay was dialled"
@@ -4698,7 +4701,8 @@ mod tests {
     -> Result {
         let (server, client, _addr, _open, _accepting) = dialling_pair().await?;
         let dial = |addrs: Vec<SocketAddr>| {
-            let target = EndpointAddr::from_parts(server.id(), addrs.into_iter().map(TransportAddr::Ip));
+            let target =
+                EndpointAddr::from_parts(server.id(), addrs.into_iter().map(TransportAddr::Ip));
             client.connect_with_opts(target, TEST_ALPN, Default::default())
         };
         let direct_only = dial(vec![unreachable(100)]).await?;
@@ -4758,7 +4762,9 @@ mod tests {
         let first = client.connect(with(unreachable(1)), TEST_ALPN).await?;
         let second = client.connect(with(unreachable(2)), TEST_ALPN).await?;
         let hints = client.inner.dial_hints(server.id()).await;
-        assert!(hints.contains(&ip_hint(unreachable(1))) && hints.contains(&ip_hint(unreachable(2))));
+        assert!(
+            hints.contains(&ip_hint(unreachable(1))) && hints.contains(&ip_hint(unreachable(2)))
+        );
 
         first.close(0u32.into(), b"done");
         time::timeout(Duration::from_secs(2), async {
@@ -4906,7 +4912,10 @@ mod tests {
         info!(?reasons, "reports after the major change");
         assert_eq!(
             reasons[..2],
-            [UpdateReason::LinkChangeMajor, UpdateReason::RelayUpgradeFailed],
+            [
+                UpdateReason::LinkChangeMajor,
+                UpdateReason::RelayUpgradeFailed
+            ],
             "the waiting failure's report was replaced"
         );
         Ok(())
@@ -4932,7 +4941,8 @@ mod tests {
 
         let (_map_a, url_a, _server_a) = run_relay_server().await?;
         let refuse = Arc::new(Refuse::default());
-        let (_map_c, url_c, _server_c) = run_relay_server_with_access(false, refuse.clone()).await?;
+        let (_map_c, url_c, _server_c) =
+            run_relay_server_with_access(false, refuse.clone()).await?;
         let ep = bind_on(single_map(&url_a)).await?;
         settle_on(&ep, &url_a, Duration::from_secs(5)).await?;
         let before = ep.metrics().net_report.reports.get();

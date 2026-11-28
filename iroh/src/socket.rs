@@ -786,7 +786,10 @@ impl DirectAddrUpdateState {
             }
             Err(_) => {
                 // A pending full report stays full when a minor reason comes in behind it.
-                if !self.want_update.is_some_and(|pending| pending.is_major() && !why.is_major()) {
+                if !self
+                    .want_update
+                    .is_some_and(|pending| pending.is_major() && !why.is_major())
+                {
                     let _ = self.want_update.insert(why);
                 }
             }

@@ -14,9 +14,9 @@ use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 use tracing::{Span, error, trace};
 
-pub(crate) use self::remote_state::{DialAttempt, PathStateReceiver};
 use self::remote_state::RemoteStateActor;
 pub(super) use self::remote_state::RemoteStateMessage;
+pub(crate) use self::remote_state::{DialAttempt, PathStateReceiver};
 pub use self::remote_state::{
     Path, PathEvent, PathEventStream, PathList, PathListIter, PathListStream, RemoteInfo,
     TransportAddrInfo, TransportAddrUsage,

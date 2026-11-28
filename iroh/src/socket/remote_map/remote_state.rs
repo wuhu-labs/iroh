@@ -842,7 +842,11 @@ impl State {
                 if self.local_direct_addrs.peek().iter().any(|a| a.addr == *sockaddr))
         };
         let targets = if let Some(addr) = self.selected_path.as_ref() {
-            trace!(?addr, ?hints, "sending datagram to selected path and the live dials' addresses");
+            trace!(
+                ?addr,
+                ?hints,
+                "sending datagram to selected path and the live dials' addresses"
+            );
 
             // TODO(Frando): We might want to include a local IP here in the future, if we confidently
             // know that it is the correct one.

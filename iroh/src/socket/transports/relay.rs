@@ -673,7 +673,9 @@ mod tests {
             network_changes.check_connection_after_network_change(false);
         }
         network_changes.check_connection_after_network_change(true);
-        assert!(logs_contain("dropping message for relay actor, channel is full"));
+        assert!(logs_contain(
+            "dropping message for relay actor, channel is full"
+        ));
         flows_reach(3, Duration::from_secs(3))
             .await
             .expect("the dropped suspension left the check-started dial alone");
@@ -733,11 +735,19 @@ mod tests {
             }
         });
         let failed = quiet.await.expect("A's backoff never grew past a second");
-        assert_eq!(flows_b.load(Ordering::SeqCst), 1, "B dials once, unanswered");
+        assert_eq!(
+            flows_b.load(Ordering::SeqCst),
+            1,
+            "B dials once, unanswered"
+        );
 
         network_changes.retry(&url_a);
         tokio::time::sleep(Duration::from_millis(300)).await;
-        assert_eq!(flows_a.load(Ordering::SeqCst), failed + 1, "the retry dialed A once");
+        assert_eq!(
+            flows_a.load(Ordering::SeqCst),
+            failed + 1,
+            "the retry dialed A once"
+        );
         network_changes.retry(&url_a);
         tokio::time::sleep(Duration::from_millis(300)).await;
         assert_eq!(

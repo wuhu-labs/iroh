@@ -2565,15 +2565,30 @@ mod tests {
         let mut tracker = PingTracker::default();
 
         let checked = tracker.check().expect("no ping outstanding");
-        assert_eq!(tracker.answered(), Some(checked), "the check's ping is answered");
+        assert_eq!(
+            tracker.answered(),
+            Some(checked),
+            "the check's ping is answered"
+        );
         let res = tokio::time::timeout(Duration::from_secs(10), tracker.timeout()).await;
         assert!(res.is_err(), "an answered check's ping timed out");
 
         let started = tokio::time::Instant::now();
         let _periodic = tracker.new_ping().expect("no ping outstanding");
-        assert_eq!(tracker.answered(), None, "a frame answered the periodic ping");
-        assert!(tracker.check().is_none(), "the periodic ping is outstanding");
-        assert_eq!(tracker.answered(), None, "a frame answered the periodic ping");
+        assert_eq!(
+            tracker.answered(),
+            None,
+            "a frame answered the periodic ping"
+        );
+        assert!(
+            tracker.check().is_none(),
+            "the periodic ping is outstanding"
+        );
+        assert_eq!(
+            tracker.answered(),
+            None,
+            "a frame answered the periodic ping"
+        );
         tracker.timeout().await;
         let periodic = |elapsed: Duration| {
             elapsed.abs_diff(Duration::from_secs(5)) < Duration::from_millis(10)
@@ -2587,8 +2602,15 @@ mod tests {
         // A periodic tick while a check's ping is outstanding makes that ping the periodic one.
         let started = tokio::time::Instant::now();
         let _checked = tracker.check().expect("no ping outstanding");
-        assert!(tracker.new_ping().is_none(), "the check's ping is outstanding");
-        assert_eq!(tracker.answered(), None, "a frame answered the periodic ping");
+        assert!(
+            tracker.new_ping().is_none(),
+            "the check's ping is outstanding"
+        );
+        assert_eq!(
+            tracker.answered(),
+            None,
+            "a frame answered the periodic ping"
+        );
         tracker.timeout().await;
         assert!(periodic(started.elapsed()), "{:?}", started.elapsed());
     }
@@ -2932,7 +2954,10 @@ mod tests {
 
         let started = tokio::time::Instant::now();
         let (keep, ()) = tokio::join!(actor.sleep_backoff(Duration::from_secs(10)), retry());
-        assert!(keep && started.elapsed() < Duration::from_secs(1), "the first retry");
+        assert!(
+            keep && started.elapsed() < Duration::from_secs(1),
+            "the first retry"
+        );
 
         let started = tokio::time::Instant::now();
         let (keep, ()) = tokio::join!(actor.sleep_backoff(Duration::from_secs(5)), retry());
@@ -2945,7 +2970,10 @@ mod tests {
         actor.dial_checks.established();
         let started = tokio::time::Instant::now();
         let (keep, ()) = tokio::join!(actor.sleep_backoff(Duration::from_secs(10)), retry());
-        assert!(keep && started.elapsed() < Duration::from_secs(1), "after a connection");
+        assert!(
+            keep && started.elapsed() < Duration::from_secs(1),
+            "after a connection"
+        );
     }
 
     /// Once a check ended a backoff, later checks on the same interfaces leave the next backoff
@@ -3107,9 +3135,8 @@ mod tests {
         let failed = {
             let home = home.clone();
             move || {
-                home.get().is_some_and(|status| {
-                    !status.is_connected() && status.last_error().is_some()
-                })
+                home.get()
+                    .is_some_and(|status| !status.is_connected() && status.last_error().is_some())
             }
         };
         wait("the outside relay's dial did not fail", Box::new(failed)).await?;
@@ -3131,7 +3158,11 @@ mod tests {
             let (failures, url) = (failures.clone(), url.clone());
             move || failures.get().contains_key(&url)
         };
-        wait("the map relay's refusal was not recorded", Box::new(recorded)).await?;
+        wait(
+            "the map relay's refusal was not recorded",
+            Box::new(recorded),
+        )
+        .await?;
         map.remove(&url);
         stop.cancel();
         tokio::time::timeout(Duration::from_secs(2), task)
@@ -3834,7 +3865,11 @@ mod tests {
             }))
         };
         tokio::time::sleep(Duration::from_secs(3)).await;
-        assert_eq!(flows.load(Ordering::SeqCst), 1, "redialled while frames arrive");
+        assert_eq!(
+            flows.load(Ordering::SeqCst),
+            1,
+            "redialled while frames arrive"
+        );
         assert!(
             received.load(Ordering::SeqCst) > before,
             "the peer's datagrams stopped arriving with the uplink"
@@ -3883,9 +3918,15 @@ mod tests {
         actor
             .handle_msg_while_connected(check(), &mut state, Some(local))
             .expect("a check on the same interfaces");
-        assert!(state.ping_pending.is_some(), "the check's ping waits to be sent");
+        assert!(
+            state.ping_pending.is_some(),
+            "the check's ping waits to be sent"
+        );
         actor.handle_relay_msg(frame(), &mut state);
-        assert_eq!(state.ping_pending, None, "the answered check's ping is still to be sent");
+        assert_eq!(
+            state.ping_pending, None,
+            "the answered check's ping is still to be sent"
+        );
 
         actor
             .handle_msg_while_connected(check(), &mut state, Some(local))
@@ -3894,7 +3935,11 @@ mod tests {
         actor
             .handle_msg_while_connected(check(), &mut state, Some(local))
             .expect("a check on the same interfaces");
-        assert_eq!(state.ping_pending, Some(next), "a third check scheduled another ping");
+        assert_eq!(
+            state.ping_pending,
+            Some(next),
+            "a third check scheduled another ping"
+        );
     }
 
     /// A TCP proxy to `target` that passes what the client sends on at 100 KiB/s, and the
@@ -4033,7 +4078,8 @@ mod tests {
     /// than [`DIAL_CHECK_WINDOW`] (a dial's budget) of wall-clock time ago, since a connection was
     /// last established, and is not forced.
     #[test]
-    fn a_check_acts_unless_a_recent_check_on_the_same_interfaces_acted_since_the_relay_was_established() {
+    fn a_check_acts_unless_a_recent_check_on_the_same_interfaces_acted_since_the_relay_was_established()
+     {
         use super::{CONNECT_TIMEOUT, DIAL_CHECK_WINDOW, DialChecks, SystemTime};
 
         assert_eq!(DIAL_CHECK_WINDOW, CONNECT_TIMEOUT);
@@ -4047,10 +4093,7 @@ mod tests {
         let ms = Duration::from_millis(1);
 
         let mut checks = DialChecks::default();
-        assert!(
-            checks.acts(t, wifi.clone(), false),
-            "no check acted yet"
-        );
+        assert!(checks.acts(t, wifi.clone(), false), "no check acted yet");
         assert!(
             !checks.acts(t + second, wifi.clone(), false),
             "same interfaces, 1 s later"
