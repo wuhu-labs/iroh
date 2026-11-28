@@ -24,12 +24,10 @@
 //!
 //! [`Client`]: iroh_relay::client::Client
 
-#[cfg(test)]
-use std::net::SocketAddr;
 use std::{
     collections::{BTreeMap, BTreeSet},
     future::Future,
-    net::IpAddr,
+    net::{IpAddr, SocketAddr},
     pin::{Pin, pin},
     sync::{
         Arc,
@@ -686,6 +684,7 @@ impl ActiveRelayActor {
             endpoints_present: BTreeSet::new(),
             last_packet_src: None,
             pong_pending: None,
+            ping_pending: None,
             established: false,
             checked: false,
             rate_limited: false,
@@ -704,6 +703,11 @@ impl ActiveRelayActor {
         let res = loop {
             if let Some(data) = state.pong_pending.take() {
                 let fut = client_sink.send(ClientToRelayMsg::Pong(data));
+                self.run_sending(fut, &mut state, &mut client_stream)
+                    .await?;
+            }
+            if let Some(data) = state.ping_pending.take() {
+                let fut = client_sink.send(ClientToRelayMsg::Ping(data));
                 self.run_sending(fut, &mut state, &mut client_stream)
                     .await?;
             }
@@ -739,43 +743,9 @@ impl ActiveRelayActor {
                         warn!("Inbox closed, shutdown.");
                         break Ok(());
                     };
-                    match msg {
-                        ActiveRelayMessage::SetHomeRelay(is_home) => {
-                            self.set_home_relay(is_home);
-                            // We are in `run_connected`, so if we just became the home
-                            // relay, publish `Connected` (the `RelayActor` only sets
-                            // `Connecting` on the URL change since it cannot know our
-                            // actual state).
-                            if is_home {
-                                self.my_relay
-                                    .set_status(&self.url, RelayConnectionState::Connected);
-                            }
-                        }
-                        ActiveRelayMessage::CheckConnection { local_ips } => {
-                            match client_stream.local_addr() {
-                                Some(addr) if local_ips.contains(&addr.ip()) => {
-                                    state.checked = true;
-                                    if let Some(data) = state.ping_tracker.check() {
-                                        let fut = client_sink.send(ClientToRelayMsg::Ping(data));
-                                        self.run_sending(fut, &mut state, &mut client_stream).await?;
-                                    }
-                                }
-                                Some(_) => break Err(e!(RunError::LocalIpInvalid)),
-                                None => break Err(e!(RunError::LocalAddrMissing)),
-                            }
-                        }
-                        #[cfg(test)]
-                        ActiveRelayMessage::GetLocalAddr(sender) => {
-                            let addr = client_stream.local_addr();
-                            sender.send(addr).ok();
-                        }
-                        #[cfg(test)]
-                        ActiveRelayMessage::PingServer(sender) => {
-                            let data = rand::random();
-                            state.test_pong = Some((data, sender));
-                            let fut = client_sink.send(ClientToRelayMsg::Ping(data));
-                            self.run_sending(fut, &mut state, &mut client_stream).await?;
-                        }
+                    let local_addr = client_stream.local_addr();
+                    if let Err(err) = self.handle_msg_while_connected(msg, &mut state, local_addr) {
+                        break Err(err);
                     }
                 }
                 count = self.relay_datagrams_send.recv_many(
@@ -925,10 +895,60 @@ impl ActiveRelayActor {
         }
     }
 
+    /// Handles an inbox message while connected, in [`Self::run_connected`] or while a send is
+    /// in flight in [`Self::run_sending`].
+    ///
+    /// A ping it starts goes to [`ConnectedRelayState::ping_pending`], which the connected loop
+    /// sends next: a send in flight stays the only writer, and a check's deadline runs from the
+    /// check even while that send is blocked.
+    fn handle_msg_while_connected(
+        &mut self,
+        msg: ActiveRelayMessage,
+        state: &mut ConnectedRelayState,
+        local_addr: Option<SocketAddr>,
+    ) -> Result<(), RunError> {
+        match msg {
+            ActiveRelayMessage::SetHomeRelay(is_home) => {
+                self.set_home_relay(is_home);
+                // We are connected, so if we just became the home relay, publish `Connected`
+                // (the `RelayActor` only sets `Connecting` on the URL change since it cannot
+                // know our actual state).
+                if is_home {
+                    self.my_relay
+                        .set_status(&self.url, RelayConnectionState::Connected);
+                }
+            }
+            ActiveRelayMessage::CheckConnection { local_ips } => match local_addr {
+                Some(addr) if local_ips.contains(&addr.ip()) => {
+                    state.checked = true;
+                    if let Some(data) = state.ping_tracker.check() {
+                        state.ping_pending = Some(data);
+                    }
+                }
+                Some(_) => return Err(e!(RunError::LocalIpInvalid)),
+                None => return Err(e!(RunError::LocalAddrMissing)),
+            },
+            #[cfg(test)]
+            ActiveRelayMessage::GetLocalAddr(sender) => {
+                sender.send(local_addr).ok();
+            }
+            #[cfg(test)]
+            ActiveRelayMessage::PingServer(sender) => {
+                let data = rand::random();
+                state.test_pong = Some((data, sender));
+                state.ping_pending = Some(data);
+            }
+        }
+        Ok(())
+    }
+
     /// Run the actor main loop while sending to the relay server.
     ///
-    /// While sending the actor should not read any inboxes which will give it more things
-    /// to send to the relay server.
+    /// While sending the actor does not read the datagrams to send, and inbox messages that
+    /// ask for a ping leave it in [`ConnectedRelayState::ping_pending`]: nothing else writes
+    /// to the relay server until this send is done.  It still reads the inbox, so a
+    /// [`ActiveRelayMessage::CheckConnection`] arms its ping deadline on a socket whose send
+    /// is blocked.
     ///
     /// # Returns
     ///
@@ -978,7 +998,17 @@ impl ActiveRelayActor {
                 _ = state.ping_tracker.timeout() => {
                     break Err(e!(RunError::PingTimeout));
                 }
-                // No need to read the inbox or datagrams to send.
+                msg = self.inbox.recv() => {
+                    let Some(msg) = msg else {
+                        warn!("Inbox closed, shutdown.");
+                        break Ok(());
+                    };
+                    let local_addr = client_stream.local_addr();
+                    if let Err(err) = self.handle_msg_while_connected(msg, state, local_addr) {
+                        break Err(err);
+                    }
+                }
+                // No need to read the datagrams to send.
                 msg = client_stream.next() => {
                     let Some(msg) = msg else {
                         break Err(e!(RunError::StreamClosedServer));
@@ -1015,6 +1045,8 @@ struct ConnectedRelayState {
     last_packet_src: Option<EndpointId>,
     /// A pong we need to send ASAP.
     pong_pending: Option<[u8; 8]>,
+    /// A ping started while a send was in flight, to send once it is done.
+    ping_pending: Option<[u8; 8]>,
     /// Whether the connection is to be considered established.
     ///
     /// This is set to `true` once a pong was received from the server.
@@ -2849,6 +2881,144 @@ mod tests {
         })
         .await
         .std_context("the third dial did not connect")?;
+        Ok(())
+    }
+
+    /// A TCP forwarder to `target` whose first flow goes silent once `freeze` is set: it stops
+    /// reading what the client sends and stops passing on what the relay sends, holding both
+    /// sockets open, like a path that went dead without a reset. Later flows forward normally.
+    /// Returns its URL and a count of the flows it accepted.
+    async fn freezing_proxy(
+        target: std::net::SocketAddr,
+        freeze: Arc<AtomicBool>,
+    ) -> (
+        RelayUrl,
+        Arc<std::sync::atomic::AtomicUsize>,
+        AbortOnDropHandle<()>,
+    ) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+
+        async fn forward(
+            mut from: impl AsyncRead + Unpin,
+            mut to: impl AsyncWrite + Unpin,
+            freeze: Option<Arc<AtomicBool>>,
+        ) {
+            let mut chunk = vec![0u8; 16 * 1024];
+            loop {
+                if freeze.as_ref().is_some_and(|f| f.load(Ordering::SeqCst)) {
+                    // Hold both ends open and never touch them again.
+                    std::future::pending::<()>().await;
+                }
+                let read = tokio::time::timeout(Duration::from_millis(20), from.read(&mut chunk));
+                match read.await {
+                    Err(_) => continue,
+                    Ok(Ok(0)) | Ok(Err(_)) => return,
+                    Ok(Ok(n)) => {
+                        if freeze.as_ref().is_some_and(|f| f.load(Ordering::SeqCst)) {
+                            std::future::pending::<()>().await;
+                        }
+                        if to.write_all(&chunk[..n]).await.is_err() {
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind proxy");
+        let url = format!("https://{}", listener.local_addr().unwrap())
+            .parse()
+            .unwrap();
+        let flows = Arc::new(AtomicUsize::new(0));
+        let counter = flows.clone();
+        let task = tokio::spawn(async move {
+            loop {
+                let (client, _) = listener.accept().await.expect("accept");
+                let first = counter.fetch_add(1, Ordering::SeqCst) == 0;
+                let relay = tokio::net::TcpStream::connect(target).await.expect("relay");
+                let freeze = first.then(|| freeze.clone());
+                let (client_read, client_write) = client.into_split();
+                let (relay_read, relay_write) = relay.into_split();
+                tokio::spawn(forward(client_read, relay_write, freeze.clone()));
+                tokio::spawn(forward(relay_read, client_write, freeze));
+            }
+        });
+        (url, flows, AbortOnDropHandle::new(task))
+    }
+
+    /// A check reaches a connection whose send is blocked on a socket gone silent, with no ping
+    /// outstanding, and its deadline redials: the check does not wait for the blocked send.
+    #[tokio::test]
+    #[traced_test]
+    async fn a_check_redials_a_silent_socket_with_an_upload_blocked_in_flight() -> Result {
+        use std::sync::atomic::Ordering;
+
+        use super::RelayConnectionState;
+
+        let (_relay_map, _relay_url, server) = test_utils::run_relay_server().await?;
+        let target = server.https_addr().expect("configured");
+        let freeze = Arc::new(AtomicBool::new(false));
+        let (url, flows, _proxy) = freezing_proxy(target, freeze.clone()).await;
+        let (actor, channels) = test_actor(url.clone(), RelayMap::empty());
+        let home = actor.my_relay.clone();
+        home.set(url.clone(), RelayConnectionState::Connecting);
+        let _actor = AbortOnDropHandle::new(tokio::spawn(actor.run()));
+
+        let connected = async || {
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while !home.get().is_some_and(|status| status.is_connected()) {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+        };
+        connected().await.std_context("not connected")?;
+        // Let the first ping, sent on connecting, get its pong, so none is outstanding.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        freeze.store(true, Ordering::SeqCst);
+        let peer = SecretKey::from_bytes(&[7u8; 32]).public();
+        let item = RelaySendItem {
+            remote_endpoint: peer,
+            url: url.clone(),
+            datagrams: Datagrams::from(vec![0u8; 32 * 1024]),
+        };
+        // Upload until the actor stops taking datagrams: its send is blocked on the full socket.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let sent = tokio::time::timeout(
+                    Duration::from_millis(500),
+                    channels._send_datagrams.send(item.clone()),
+                );
+                if sent.await.is_err() {
+                    break;
+                }
+            }
+        })
+        .await
+        .std_context("the upload never blocked")?;
+        assert_eq!(flows.load(Ordering::SeqCst), 1);
+
+        let started = std::time::Instant::now();
+        channels
+            .inbox
+            .send(ActiveRelayMessage::CheckConnection {
+                local_ips: vec![std::net::Ipv4Addr::LOCALHOST.into()],
+            })
+            .await
+            .std_context("send check connection")?;
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while flows.load(Ordering::SeqCst) < 2 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .std_context("no redial within 3s of the check: it waited for the blocked send")?;
+        info!("redialled {:?} after the check", started.elapsed());
         Ok(())
     }
 
