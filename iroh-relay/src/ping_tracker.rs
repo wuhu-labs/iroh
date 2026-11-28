@@ -49,10 +49,14 @@ impl PingTracker {
         self.max_timeout
     }
 
-    /// Starts a new ping with an RTT-based timeout.
-    pub fn new_ping(&mut self) -> [u8; 8] {
+    /// Starts a new ping with an RTT-based timeout, unless one is outstanding: that ping, and its
+    /// deadline, which a [`Self::check`] may have brought in, stay, and nothing is to be sent.
+    pub fn new_ping(&mut self) -> Option<[u8; 8]> {
+        if self.inner.is_some() {
+            return None;
+        }
         let timeout = self.ping_timeout();
-        self.new_ping_with_timeout(timeout)
+        Some(self.new_ping_with_timeout(timeout))
     }
 
     /// Starts a new ping with a custom timeout.

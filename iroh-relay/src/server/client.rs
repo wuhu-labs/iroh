@@ -429,10 +429,11 @@ where
                     trace!("keep alive ping");
                     // new interval
                     ping_interval.reset_after(next_interval());
-                    let data = self.ping_tracker.new_ping();
-                    self.write_frame(RelayToClientMsg::Ping(data))
-                        .await
-                        .map_err(|err| e!(RunError::WriteFrame, err))?;
+                    if let Some(data) = self.ping_tracker.new_ping() {
+                        self.write_frame(RelayToClientMsg::Ping(data))
+                            .await
+                            .map_err(|err| e!(RunError::WriteFrame, err))?;
+                    }
                 }
             }
 

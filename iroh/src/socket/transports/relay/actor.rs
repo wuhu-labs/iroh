@@ -657,9 +657,10 @@ impl ActiveRelayActor {
                     break Err(e!(RunError::PingTimeout));
                 }
                 _ = ping_interval.tick() => {
-                    let data = state.ping_tracker.new_ping();
-                    let fut = client_sink.send(ClientToRelayMsg::Ping(data));
-                    self.run_sending(fut, &mut state, &mut client_stream).await?;
+                    if let Some(data) = state.ping_tracker.new_ping() {
+                        let fut = client_sink.send(ClientToRelayMsg::Ping(data));
+                        self.run_sending(fut, &mut state, &mut client_stream).await?;
+                    }
                 }
                 msg = self.inbox.recv() => {
                     let Some(msg) = msg else {
@@ -2151,11 +2152,39 @@ mod tests {
             started.elapsed()
         );
 
-        let data = tracker.new_ping();
+        let data = tracker.new_ping().expect("the timeout ended the last ping");
         tracker.pong_received(data);
         assert!(
             tracker.check().is_some(),
             "no ping outstanding: a check sends one"
+        );
+    }
+
+    /// A periodic ping while a check's ping is outstanding neither replaces that ping nor moves
+    /// its deadline out: the check's 1.5s budget holds, and the check's pong still answers.
+    #[tokio::test]
+    async fn a_periodic_ping_keeps_an_outstanding_checks_ping_and_deadline() {
+        tokio::time::pause();
+        let mut tracker = PingTracker::default();
+        let started = tokio::time::Instant::now();
+        assert!(tracker.check().is_some());
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let _ = tracker.new_ping();
+        tracker.timeout().await;
+        assert!(
+            started.elapsed() < Duration::from_millis(1510),
+            "the periodic ping moved the check's deadline to {:?}",
+            started.elapsed()
+        );
+
+        let checked = tracker.check().expect("no ping outstanding");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let _ = tracker.new_ping();
+        tracker.pong_received(checked);
+        let res = tokio::time::timeout(Duration::from_secs(10), tracker.timeout()).await;
+        assert!(
+            res.is_err(),
+            "the check's pong answered the outstanding ping"
         );
     }
 
@@ -2164,7 +2193,7 @@ mod tests {
         tokio::time::pause();
         let mut tracker = PingTracker::default();
 
-        let ping0 = tracker.new_ping();
+        let ping0 = tracker.new_ping().expect("no ping outstanding");
 
         let res = tokio::time::timeout(Duration::from_secs(1), tracker.timeout()).await;
         assert!(res.is_err(), "no ping timeout has elapsed yet");
