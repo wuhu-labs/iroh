@@ -174,6 +174,8 @@ struct ActiveRelayActor {
     dial_checks: DialChecks,
     /// The auth token the dial in flight presents.
     dial_token: Option<String>,
+    /// The reads of the interfaces that had started when the last dial did.
+    dial_reads: u64,
     /// The endpoint's [`Suspensions`], watched in every state: a change is a suspension of the
     /// device the caller reported since this actor last looked.
     suspended: watch::Receiver<u64>,
@@ -275,6 +277,16 @@ impl Interfaces {
         });
         sample
     }
+
+    /// The reads that have started.
+    fn started(&self) -> u64 {
+        self.0.reads.load(Ordering::SeqCst)
+    }
+
+    /// The IPs the newest read that finished found.
+    fn latest(&self) -> Vec<IpAddr> {
+        self.0.latest.borrow().ips.clone()
+    }
 }
 
 /// Remembers the last connection check that made the actor dial at once, by restarting a dial
@@ -301,8 +313,8 @@ struct DialChecks {
 /// What a message to a disconnected actor asks of its dial or backoff.
 #[derive(Debug)]
 enum Nudge {
-    /// A connection check, which found `local_ips`.
-    Check { local_ips: Vec<IpAddr> },
+    /// A connection check, and what its read of the interfaces found.
+    Check { sample: Sample },
     /// End the backoff.
     Retry,
 }
@@ -342,9 +354,9 @@ impl DialChecks {
         true
     }
 
-    /// A suspension made the actor dial at once at `now`, on the `local_ips` it read just before
-    /// the dial: like a check that acted, so the check the caller sends beside it leaves that
-    /// dial alone on the same interfaces and restarts it on others.
+    /// A suspension made the actor dial at once at `now`, on the `local_ips` the newest read that
+    /// finished found: like a check that acted, so a later check on the same interfaces leaves
+    /// that dial alone and one on others restarts it.
     fn suspended(&mut self, now: SystemTime, mut local_ips: Vec<IpAddr>) {
         local_ips.sort();
         local_ips.dedup();
@@ -523,6 +535,7 @@ impl ActiveRelayActor {
             upgrade_failures,
             dial_checks: DialChecks::default(),
             dial_token: None,
+            dial_reads: 0,
             suspended: suspensions.watch(),
             interfaces,
         }
@@ -638,8 +651,8 @@ impl ActiveRelayActor {
                 }
                 Ok(()) = self.suspended.changed() => {
                     debug!("The device was suspended, ending backoff.");
-                    let sample = self.interfaces.read().await;
-                    self.dial_checks.suspended(SystemTime::now(), sample.ips);
+                    self.dial_checks
+                        .suspended(SystemTime::now(), self.interfaces.latest());
                     return true;
                 }
                 msg = self.inbox.recv() => {
@@ -648,9 +661,8 @@ impl ActiveRelayActor {
                         return false;
                     };
                     match self.handle_msg_while_disconnected(msg) {
-                        Some(Nudge::Check { local_ips }) => {
-                            let forced = self.dial_token != self.current_token();
-                            if self.dial_checks.acts(SystemTime::now(), local_ips, forced) {
+                        Some(Nudge::Check { sample }) => {
+                            if self.check_acts(sample) {
                                 debug!("Network changed, ending backoff.");
                                 return true;
                             }
@@ -690,9 +702,7 @@ impl ActiveRelayActor {
                 self.set_home_relay(is_home);
             }
             ActiveRelayMessage::CheckConnection { sample } => {
-                return Some(Nudge::Check {
-                    local_ips: sample.ips,
-                });
+                return Some(Nudge::Check { sample });
             }
             ActiveRelayMessage::Retry => return Some(Nudge::Retry),
             #[cfg(test)]
@@ -811,8 +821,8 @@ impl ActiveRelayActor {
                 }
                 Ok(()) = self.suspended.changed() => {
                     debug!("The device was suspended, restarting dial.");
-                    let sample = self.interfaces.read().await;
-                    self.dial_checks.suspended(SystemTime::now(), sample.ips);
+                    self.dial_checks
+                        .suspended(SystemTime::now(), self.interfaces.latest());
                     dialing_fut.set(self.dial_relay());
                 }
                 msg = self.inbox.recv() => {
@@ -821,11 +831,10 @@ impl ActiveRelayActor {
                         break None;
                     };
                     // A retry leaves a dial in flight alone.
-                    if let Some(Nudge::Check { local_ips }) =
+                    if let Some(Nudge::Check { sample }) =
                         self.handle_msg_while_disconnected(msg)
                     {
-                        let forced = self.dial_token != self.current_token();
-                        if self.dial_checks.acts(SystemTime::now(), local_ips, forced) {
+                        if self.check_acts(sample) {
                             debug!("Network changed, restarting dial.");
                             dialing_fut.set(self.dial_relay());
                         } else {
@@ -851,6 +860,18 @@ impl ActiveRelayActor {
         }
     }
 
+    /// Whether a check that read `sample` makes the actor dial at once. Not if its read started
+    /// before the last dial did, which is newer than what it found, unless the relay map holds
+    /// other credentials than that dial presents; otherwise as [`DialChecks::acts`] says.
+    fn check_acts(&mut self, sample: Sample) -> bool {
+        let forced = self.dial_token != self.current_token();
+        if !forced && sample.read <= self.dial_reads {
+            debug!("A check read before the last dial started, leaving it alone.");
+            return false;
+        }
+        self.dial_checks.acts(SystemTime::now(), sample.ips, forced)
+    }
+
     /// The auth token the relay map holds for this relay now.
     fn current_token(&self) -> Option<String> {
         self.relay_map
@@ -867,6 +888,7 @@ impl ActiveRelayActor {
     fn dial_relay(&mut self) -> impl Future<Output = Result<Client, DialError>> + use<> {
         let mut client_builder = self.relay_client_builder.clone();
         self.dial_token = self.current_token();
+        self.dial_reads = self.interfaces.started();
         if let Some(token) = self.dial_token.clone() {
             client_builder = client_builder.auth_token(token);
         }
@@ -1169,6 +1191,9 @@ impl ActiveRelayActor {
                     self.my_relay
                         .set_status(&self.url, RelayConnectionState::Connected);
                 }
+            }
+            ActiveRelayMessage::CheckConnection { sample } if sample.read <= self.dial_reads => {
+                debug!("A check read before this connection's dial started, ignoring it.");
             }
             ActiveRelayMessage::CheckConnection { sample } => match local_addr {
                 Some(addr) if sample.ips.contains(&addr.ip()) => {
@@ -1680,6 +1705,16 @@ impl RelayActor {
         // When this future is present, it is sending pending datagrams to an
         // ActiveRelayActor.  We can not process further datagrams during this time.
         let mut datagram_send_fut = std::pin::pin!(MaybeFuture::None);
+
+        // The relay actors start in the loop: the first dial of each has a read before it.
+        if self
+            .cancel_token
+            .run_until_cancelled(self.config.interfaces.read())
+            .await
+            .is_none()
+        {
+            return;
+        }
 
         loop {
             tokio::select! {
@@ -3880,11 +3915,11 @@ mod tests {
         );
     }
 
-    /// The dial a suspension starts runs on the interfaces the actor read just before it: a check
-    /// that finds other interfaces restarts it, one that finds those leaves it alone.
+    /// The dial a suspension starts runs on the interfaces the newest finished read found: a
+    /// later check that finds other interfaces restarts it, one that finds those leaves it alone.
     #[tokio::test]
     #[traced_test]
-    async fn a_suspensions_dial_runs_on_the_interfaces_the_actor_read_before_it() -> Result {
+    async fn a_suspensions_dial_runs_on_the_interfaces_last_read() -> Result {
         use std::sync::atomic::Ordering;
 
         use super::RelayConnectionState;
@@ -3895,6 +3930,7 @@ mod tests {
         let (mut actor, channels) = test_actor(url.clone(), RelayMap::empty());
         let suspensions = super::Suspensions::default();
         actor.suspended = suspensions.watch();
+        let read = actor.interfaces.read().await.ips;
         actor
             .my_relay
             .set(url.clone(), RelayConnectionState::Connecting);
@@ -3916,7 +3952,6 @@ mod tests {
                 .await
                 .ok();
         };
-        let read = super::local_ips().await;
         let other: Vec<std::net::IpAddr> = vec![std::net::Ipv4Addr::new(10, 99, 0, 2).into()];
         assert!(!read.contains(&other[0]));
 
@@ -4008,6 +4043,56 @@ mod tests {
             2,
             "a check read before the suspension's dial restarted it"
         );
+        Ok(())
+    }
+
+    /// A check whose read of the interfaces started before the dial of the connection leaves the
+    /// connection alone, though the interfaces it found do not hold the connection's address.
+    #[tokio::test]
+    #[traced_test]
+    async fn a_check_read_before_a_connections_dial_leaves_it_alone() -> Result {
+        use std::sync::atomic::Ordering;
+
+        use super::RelayConnectionState;
+
+        let (_relay_map, _relay_url, server) = test_utils::run_relay_server().await?;
+        let target = server.https_addr().expect("configured");
+        let (url, flows, _proxy) = slow_proxy(target, Duration::ZERO, 0).await;
+        let (mut actor, channels) = test_actor(url.clone(), RelayMap::empty());
+        let (interfaces, mut reads) = scripted_interfaces();
+        actor.interfaces = interfaces.clone();
+        let home = actor.my_relay.clone();
+        home.set(url.clone(), RelayConnectionState::Connecting);
+        let checking = tokio::spawn({
+            let interfaces = interfaces.clone();
+            async move { interfaces.read().await }
+        });
+        let first = reads.recv().await.expect("the check's read");
+        let _actor = AbortOnDropHandle::new(tokio::spawn(actor.run()));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !home.get().is_some_and(|status| status.is_connected()) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .std_context("not connected")?;
+
+        first
+            .send(vec![std::net::Ipv4Addr::new(10, 99, 0, 2).into()])
+            .ok();
+        let sample = checking.await.expect("read");
+        channels
+            .inbox
+            .send(ActiveRelayMessage::CheckConnection { sample })
+            .await
+            .ok();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(
+            flows.load(Ordering::SeqCst),
+            1,
+            "a check read before the connection's dial ended it"
+        );
+        assert!(home.get().is_some_and(|status| status.is_connected()));
         Ok(())
     }
 
