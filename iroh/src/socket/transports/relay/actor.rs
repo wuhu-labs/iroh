@@ -4419,6 +4419,48 @@ mod tests {
         Ok(())
     }
 
+    /// A relay actor whose wake's read of the interfaces hangs still starts a relay actor for a
+    /// datagram, which dials.
+    #[tokio::test]
+    #[traced_test]
+    async fn a_relay_actor_dials_for_a_datagram_while_a_wakes_read_of_the_interfaces_hangs() -> Result {
+        use std::sync::atomic::Ordering;
+
+        let (_relay_map, _relay_url, server) = test_utils::run_relay_server().await?;
+        let target = server.https_addr().expect("configured");
+        let (url, flows, _proxy) = slow_proxy(target, Duration::ZERO, 100).await;
+        let (interfaces, mut reads) = scripted_interfaces();
+        let (inbox, datagrams, _recv, _actor) =
+            relay_actor_with(interfaces, Default::default(), Default::default());
+        reads
+            .recv()
+            .await
+            .expect("the relay actor's first read")
+            .send(vec![std::net::Ipv4Addr::LOCALHOST.into()])
+            .ok();
+        inbox
+            .send(RelayActorMessage::CheckConnectionAfterNetworkChange)
+            .await
+            .std_context("relay actor alive")?;
+        let _wake_read = reads.recv().await.expect("the wake's read");
+        datagrams
+            .send(RelaySendItem {
+                remote_endpoint: SecretKey::from_bytes(&[2u8; 32]).public(),
+                url,
+                datagrams: Datagrams::from(&b"hello"[..]),
+            })
+            .await
+            .std_context("relay actor alive")?;
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while flows.load(Ordering::SeqCst) < 1 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .std_context("no dial while the wake's read hangs")?;
+        Ok(())
+    }
+
     /// A suspension restarts the dial while a read of the interfaces hangs, and the actor goes
     /// on answering whether it has a route.
     #[tokio::test]
