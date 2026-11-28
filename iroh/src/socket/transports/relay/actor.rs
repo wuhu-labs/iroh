@@ -2903,6 +2903,20 @@ mod tests {
         (interfaces, requests_rx)
     }
 
+    /// Reads `interfaces`, whose next read `reads` hands out, as finding `ips`.
+    async fn read_as(
+        interfaces: &super::Interfaces,
+        reads: &mut mpsc::UnboundedReceiver<oneshot::Sender<Vec<std::net::IpAddr>>>,
+        ips: Vec<std::net::IpAddr>,
+    ) -> Sample {
+        let reading = tokio::spawn({
+            let interfaces = interfaces.clone();
+            async move { interfaces.read().await }
+        });
+        reads.recv().await.expect("a read").send(ips).ok();
+        reading.await.expect("read")
+    }
+
     fn undialable_actor() -> (ActiveRelayActor, ActorChannels) {
         test_actor("https://relay.invalid".parse().unwrap(), RelayMap::empty())
     }
@@ -4134,6 +4148,101 @@ mod tests {
             "a check read before the suspension's dial started restarted it"
         );
         Ok(())
+    }
+
+    /// A check that restarts a dial while a newer read than its own has ended records that read's
+    /// interfaces with that read for the dial: a later check on those interfaces leaves the dial
+    /// alone.
+    #[tokio::test]
+    #[traced_test]
+    async fn a_dial_a_check_restarts_records_the_interfaces_of_the_read_it_counts_as_its_own()
+    -> Result {
+        use std::sync::atomic::Ordering;
+
+        use super::RelayConnectionState;
+
+        let (_relay_map, _relay_url, server) = test_utils::run_relay_server().await?;
+        let target = server.https_addr().expect("configured");
+        let (url, flows, _proxy) = slow_proxy(target, Duration::ZERO, 100).await;
+        let (mut actor, channels) = test_actor(url.clone(), RelayMap::empty());
+        let (interfaces, mut reads) = scripted_interfaces();
+        actor.interfaces = interfaces.clone();
+        actor
+            .my_relay
+            .set(url.clone(), RelayConnectionState::Connecting);
+        let _actor = AbortOnDropHandle::new(tokio::spawn(actor.run()));
+        let flows_reach = |n: usize, within: Duration| {
+            let flows = flows.clone();
+            tokio::time::timeout(within, async move {
+                while flows.load(Ordering::SeqCst) < n {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+        };
+        let wifi: Vec<std::net::IpAddr> = vec![std::net::Ipv4Addr::new(192, 168, 1, 2).into()];
+        let cell: Vec<std::net::IpAddr> = vec![std::net::Ipv4Addr::new(10, 99, 0, 2).into()];
+
+        flows_reach(1, Duration::from_secs(2))
+            .await
+            .std_context("no first dial")?;
+        let on_wifi = read_as(&interfaces, &mut reads, wifi).await;
+        let _on_cell = read_as(&interfaces, &mut reads, cell.clone()).await;
+        channels
+            .inbox
+            .send(ActiveRelayMessage::CheckConnection { sample: on_wifi })
+            .await
+            .ok();
+        flows_reach(2, Duration::from_secs(2))
+            .await
+            .std_context("the check left the dial alone")?;
+        let again_on_cell = read_as(&interfaces, &mut reads, cell).await;
+        channels
+            .inbox
+            .send(ActiveRelayMessage::CheckConnection {
+                sample: again_on_cell,
+            })
+            .await
+            .ok();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(
+            flows.load(Ordering::SeqCst),
+            2,
+            "a check on the interfaces of the read the check's dial counts as its own restarted it"
+        );
+        Ok(())
+    }
+
+    /// A check that ends a backoff while a newer read than its own has ended: the dial after the
+    /// backoff records that read's interfaces with that read, so a later check on those interfaces
+    /// leaves it alone.
+    #[tokio::test]
+    #[traced_test]
+    async fn the_dial_after_a_backoff_a_check_ended_records_the_interfaces_of_the_read_it_counts_as_its_own()
+     {
+        let (mut actor, channels) = undialable_actor();
+        let (interfaces, mut reads) = scripted_interfaces();
+        actor.interfaces = interfaces.clone();
+        let wifi: Vec<std::net::IpAddr> = vec![std::net::Ipv4Addr::new(192, 168, 1, 2).into()];
+        let cell: Vec<std::net::IpAddr> = vec![std::net::Ipv4Addr::new(10, 99, 0, 2).into()];
+
+        let on_wifi = read_as(&interfaces, &mut reads, wifi).await;
+        let _on_cell = read_as(&interfaces, &mut reads, cell.clone()).await;
+        channels
+            .inbox
+            .send(ActiveRelayMessage::CheckConnection { sample: on_wifi })
+            .await
+            .ok();
+        assert!(
+            actor.sleep_backoff(Duration::from_secs(10)).await,
+            "the check left the backoff to run"
+        );
+        // What the dial after the backoff starts with, see `run_dialing`.
+        let _dial = actor.dial_relay();
+        let again_on_cell = read_as(&interfaces, &mut reads, cell).await;
+        assert!(
+            !actor.check_acts(again_on_cell),
+            "a check on the interfaces of the read the dial counts as its own restarts it"
+        );
     }
 
     /// A check whose read of the interfaces ended before the dial of the connection started leaves
