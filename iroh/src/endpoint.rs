@@ -150,6 +150,7 @@ pub struct Builder {
     net_report_config: NetReportConfig,
     crypto_provider: Option<Arc<rustls::crypto::CryptoProvider>>,
     configured_addrs: BTreeSet<SocketAddr>,
+    interfaces: crate::socket::transports::Interfaces,
 }
 
 impl From<RelayMode> for Option<TransportConfig> {
@@ -218,6 +219,7 @@ impl Builder {
             net_report_config: Default::default(),
             crypto_provider: None,
             configured_addrs: Default::default(),
+            interfaces: Default::default(),
         }
     }
 
@@ -284,6 +286,7 @@ impl Builder {
             net_report_config: self.net_report_config,
             static_config,
             configured_addrs: self.configured_addrs,
+            interfaces: self.interfaces,
         };
 
         let inner = socket::EndpointInner::bind(sock_opts)
@@ -501,6 +504,13 @@ impl Builder {
             }
         }
         Ok(self)
+    }
+
+    /// Reads the local interfaces with `interfaces` instead.
+    #[cfg(test)]
+    pub(crate) fn interfaces(mut self, interfaces: crate::socket::transports::Interfaces) -> Self {
+        self.interfaces = interfaces;
+        self
     }
 
     /// Removes all IP based transports.
@@ -2442,6 +2452,47 @@ mod tests {
 
         server.await.anyerr()??;
         client.await.anyerr()??;
+        Ok(())
+    }
+
+    /// A fresh relay-only endpoint whose first read of the local interfaces never ends still
+    /// dials a peer over the relay.
+    #[tokio::test]
+    #[traced_test]
+    async fn a_fresh_endpoint_connects_over_the_relay_while_its_first_read_of_the_interfaces_hangs()
+    -> Result {
+        let (relay_map, _relay_url, _guard) = run_relay_server().await?;
+        let server = Endpoint::builder(presets::Minimal)
+            .relay_mode(RelayMode::Custom(relay_map.clone()))
+            .ca_tls_config(CaTlsConfig::insecure_skip_verify())
+            .alpns(vec![TEST_ALPN.to_vec()])
+            .clear_ip_transports()
+            .bind()
+            .await?;
+        server.online().await;
+        let client = Endpoint::builder(presets::Minimal)
+            .relay_mode(RelayMode::Custom(relay_map))
+            .ca_tls_config(CaTlsConfig::insecure_skip_verify())
+            .clear_ip_transports()
+            .interfaces(crate::socket::transports::Interfaces::reading(|| {
+                Box::pin(std::future::pending())
+            }))
+            .bind()
+            .await?;
+        let accepted = tokio::spawn({
+            let server = server.clone();
+            async move { server.accept().await.expect("incoming").await.anyerr() }
+        });
+        let conn = tokio::time::timeout(
+            Duration::from_secs(3),
+            client.connect(server.addr(), TEST_ALPN),
+        )
+        .await
+        .std_context("no connection while the first read hangs")??;
+        accepted.await.anyerr()??;
+        conn.close(0u32.into(), b"bye");
+        client.close().await;
+        server.close().await;
         Ok(())
     }
 

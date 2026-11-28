@@ -22,8 +22,8 @@ use crate::endpoint::RelayStatus;
 mod actor;
 
 pub(crate) use self::actor::{
-    Config as RelayActorConfig, HomeRelayWatch, RelayConnectionFailure, RelayConnectionState,
-    RelayUpgradeFailures, Suspensions,
+    Config as RelayActorConfig, HomeRelayWatch, Interfaces, RelayConnectionFailure,
+    RelayConnectionState, RelayUpgradeFailures, Suspensions,
 };
 use self::actor::{RelayActor, RelayActorMessage, RelayRecvDatagram, RelaySendItem};
 

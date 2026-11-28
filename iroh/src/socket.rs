@@ -79,8 +79,8 @@ use crate::{
         concurrent_read_map::ReadOnlyMap,
         remote_map::{DialAttempt, MappedAddrs, PathSelector, PathStateReceiver, RemoteInfo},
         transports::{
-            HomeRelayWatch, HomeRelayWatcher, RelayConnectionState, RelayUpgradeFailures,
-            Suspensions,
+            HomeRelayWatch, HomeRelayWatcher, Interfaces, RelayConnectionState,
+            RelayUpgradeFailures, Suspensions,
         },
     },
     tls::{
@@ -199,6 +199,9 @@ pub(crate) struct Options {
 
     /// Explicitly configured external addresses to advertise.
     pub(crate) configured_addrs: BTreeSet<SocketAddr>,
+
+    /// The local interfaces, as the relay actors read them.
+    pub(crate) interfaces: Interfaces,
 }
 
 /// Inner state for an iroh [`crate::Endpoint`].
@@ -929,6 +932,7 @@ impl EndpointInner {
             net_report_config,
             static_config,
             configured_addrs,
+            interfaces,
         } = opts;
 
         let address_lookup =
@@ -965,7 +969,7 @@ impl EndpointInner {
             my_relay: HomeRelayWatch::default(),
             upgrade_failures: upgrade_failures.clone(),
             suspensions: suspensions.clone(),
-            interfaces: Default::default(),
+            interfaces,
             secret_key: secret_key.clone(),
             #[cfg(not(wasm_browser))]
             dns_resolver: dns_resolver.clone(),
@@ -2322,6 +2326,7 @@ mod tests {
             net_report_config: Default::default(),
             static_config,
             configured_addrs: Default::default(),
+            interfaces: Default::default(),
         }
     }
 
@@ -2738,6 +2743,7 @@ mod tests {
             net_report_config: Default::default(),
             static_config,
             configured_addrs: Default::default(),
+            interfaces: Default::default(),
         };
         let sock = EndpointInner::bind(opts).await?;
         Ok(sock)

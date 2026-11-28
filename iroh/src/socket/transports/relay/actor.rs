@@ -254,7 +254,7 @@ impl Default for Interfaces {
 
 impl Interfaces {
     /// Interfaces whose IPs `reader` reads.
-    fn reading(reader: impl Fn() -> ReadIps + Send + Sync + 'static) -> Self {
+    pub(crate) fn reading(reader: impl Fn() -> ReadIps + Send + Sync + 'static) -> Self {
         Self(Arc::new(InterfacesInner {
             reader: Box::new(reader),
             reads: AtomicU64::new(0),
@@ -4385,6 +4385,38 @@ mod tests {
         flows_reach(3, Duration::from_secs(1))
             .await
             .std_context("the wake's read of other interfaces left the connection alone")?;
+        Ok(())
+    }
+
+    /// A fresh relay actor whose first read of the interfaces hangs still starts a relay actor
+    /// for a datagram, which dials.
+    #[tokio::test]
+    #[traced_test]
+    async fn a_fresh_relay_actor_dials_while_its_first_read_of_the_interfaces_hangs() -> Result {
+        use std::sync::atomic::Ordering;
+
+        let (_relay_map, _relay_url, server) = test_utils::run_relay_server().await?;
+        let target = server.https_addr().expect("configured");
+        let (url, flows, _proxy) = slow_proxy(target, Duration::ZERO, 100).await;
+        let (interfaces, mut reads) = scripted_interfaces();
+        let (_inbox, datagrams, _recv, _actor) =
+            relay_actor_with(interfaces, Default::default(), Default::default());
+        let _first_read = reads.recv().await.expect("the relay actor's first read");
+        datagrams
+            .send(RelaySendItem {
+                remote_endpoint: SecretKey::from_bytes(&[2u8; 32]).public(),
+                url,
+                datagrams: Datagrams::from(&b"hello"[..]),
+            })
+            .await
+            .std_context("relay actor alive")?;
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while flows.load(Ordering::SeqCst) < 1 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .std_context("no dial while the first read hangs")?;
         Ok(())
     }
 
