@@ -2283,12 +2283,27 @@ mod tests {
         mpsc::Receiver<RelayRecvDatagram>,
         AbortOnDropHandle<()>,
     ) {
+        relay_actor_with(Default::default(), Default::default(), Default::default())
+    }
+
+    /// [`setup_relay_actor`], whose relay actors read `interfaces`, watch `suspensions` and
+    /// publish to `my_relay`.
+    fn relay_actor_with(
+        interfaces: super::Interfaces,
+        suspensions: super::Suspensions,
+        my_relay: super::HomeRelayWatch,
+    ) -> (
+        mpsc::Sender<RelayActorMessage>,
+        mpsc::Sender<RelaySendItem>,
+        mpsc::Receiver<RelayRecvDatagram>,
+        AbortOnDropHandle<()>,
+    ) {
         let (datagram_recv_tx, datagram_recv_rx) = mpsc::channel(16);
         let config = Config {
-            my_relay: Default::default(),
+            my_relay,
             upgrade_failures: Default::default(),
-            suspensions: Default::default(),
-            interfaces: Default::default(),
+            suspensions,
+            interfaces,
             secret_key: SecretKey::from_bytes(&[1u8; 32]),
             dns_resolver: DnsResolver::new(),
             proxy_url: None,
@@ -3981,11 +3996,12 @@ mod tests {
         Ok(())
     }
 
-    /// A check whose read of the interfaces started before a suspension's dial leaves that dial
-    /// alone, whatever it found: the dial is newer than what it read.
+    /// A check whose read of the interfaces started before a suspension's dial and ended after it
+    /// is newer than the interfaces that dial ran on: when it found others, it restarts the dial.
     #[tokio::test]
     #[traced_test]
-    async fn a_check_read_before_a_suspensions_dial_leaves_it_alone() -> Result {
+    async fn a_check_whose_read_ends_after_a_suspensions_dial_restarts_it_when_it_found_other_interfaces()
+    -> Result {
         use std::sync::atomic::Ordering;
 
         use super::RelayConnectionState;
@@ -4010,7 +4026,6 @@ mod tests {
                 }
             })
         };
-        let loopback: std::net::IpAddr = std::net::Ipv4Addr::LOCALHOST.into();
         let other: std::net::IpAddr = std::net::Ipv4Addr::new(10, 99, 0, 2).into();
 
         flows_reach(1, Duration::from_secs(2))
@@ -4021,11 +4036,6 @@ mod tests {
             async move { interfaces.read().await }
         });
         let first = reads.recv().await.expect("the check's read");
-        let _answer_the_rest = AbortOnDropHandle::new(tokio::spawn(async move {
-            while let Some(read) = reads.recv().await {
-                read.send(vec![loopback]).ok();
-            }
-        }));
         suspensions.note();
         flows_reach(2, Duration::from_secs(2))
             .await
@@ -4037,17 +4047,77 @@ mod tests {
             .send(ActiveRelayMessage::CheckConnection { sample })
             .await
             .ok();
+        flows_reach(3, Duration::from_secs(1)).await.std_context(
+            "a check that found other interfaces after the suspension's dial started left it alone",
+        )?;
+        Ok(())
+    }
+
+    /// A check whose read ended before a suspension's dial started leaves that dial alone,
+    /// whatever it found: the dial ran on what it read.
+    #[tokio::test]
+    #[traced_test]
+    async fn a_check_whose_read_ended_before_a_suspensions_dial_leaves_it_alone() -> Result {
+        use std::sync::atomic::Ordering;
+
+        use super::RelayConnectionState;
+
+        let (_relay_map, _relay_url, server) = test_utils::run_relay_server().await?;
+        let target = server.https_addr().expect("configured");
+        let (url, flows, _proxy) = slow_proxy(target, Duration::ZERO, 100).await;
+        let (mut actor, channels) = test_actor(url.clone(), RelayMap::empty());
+        let suspensions = super::Suspensions::default();
+        actor.suspended = suspensions.watch();
+        let (interfaces, mut reads) = scripted_interfaces();
+        actor.interfaces = interfaces.clone();
+        actor
+            .my_relay
+            .set(url.clone(), RelayConnectionState::Connecting);
+        let _actor = AbortOnDropHandle::new(tokio::spawn(actor.run()));
+        let flows_reach = |n: usize, within: Duration| {
+            let flows = flows.clone();
+            tokio::time::timeout(within, async move {
+                while flows.load(Ordering::SeqCst) < n {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+        };
+        let other: std::net::IpAddr = std::net::Ipv4Addr::new(10, 99, 0, 2).into();
+
+        flows_reach(1, Duration::from_secs(2))
+            .await
+            .std_context("no first dial")?;
+        let checking = tokio::spawn({
+            let interfaces = interfaces.clone();
+            async move { interfaces.read().await }
+        });
+        reads
+            .recv()
+            .await
+            .expect("the check's read")
+            .send(vec![other])
+            .ok();
+        let sample = checking.await.expect("read");
+        suspensions.note();
+        flows_reach(2, Duration::from_secs(2))
+            .await
+            .std_context("the suspension left the dial alone")?;
+        channels
+            .inbox
+            .send(ActiveRelayMessage::CheckConnection { sample })
+            .await
+            .ok();
         tokio::time::sleep(Duration::from_millis(500)).await;
         assert_eq!(
             flows.load(Ordering::SeqCst),
             2,
-            "a check read before the suspension's dial restarted it"
+            "a check read before the suspension's dial started restarted it"
         );
         Ok(())
     }
 
-    /// A check whose read of the interfaces started before the dial of the connection leaves the
-    /// connection alone, though the interfaces it found do not hold the connection's address.
+    /// A check whose read of the interfaces ended before the dial of the connection started leaves
+    /// the connection alone, though the interfaces it found do not hold the connection's address.
     #[tokio::test]
     #[traced_test]
     async fn a_check_read_before_a_connections_dial_leaves_it_alone() -> Result {
@@ -4067,7 +4137,13 @@ mod tests {
             let interfaces = interfaces.clone();
             async move { interfaces.read().await }
         });
-        let first = reads.recv().await.expect("the check's read");
+        reads
+            .recv()
+            .await
+            .expect("the check's read")
+            .send(vec![std::net::Ipv4Addr::new(10, 99, 0, 2).into()])
+            .ok();
+        let sample = checking.await.expect("read");
         let _actor = AbortOnDropHandle::new(tokio::spawn(actor.run()));
         tokio::time::timeout(Duration::from_secs(2), async {
             while !home.get().is_some_and(|status| status.is_connected()) {
@@ -4077,10 +4153,6 @@ mod tests {
         .await
         .std_context("not connected")?;
 
-        first
-            .send(vec![std::net::Ipv4Addr::new(10, 99, 0, 2).into()])
-            .ok();
-        let sample = checking.await.expect("read");
         channels
             .inbox
             .send(ActiveRelayMessage::CheckConnection { sample })
@@ -4093,6 +4165,230 @@ mod tests {
             "a check read before the connection's dial ended it"
         );
         assert!(home.get().is_some_and(|status| status.is_connected()));
+        Ok(())
+    }
+
+    /// A wake through a [`RelayActor`] on a relay that never answers: its relay actor dials, then
+    /// the wake's check starts reading the interfaces, the actor handles the suspension, and only
+    /// once the suspension's dial started does that read end, finding `found`. Returns the dials.
+    async fn a_wake_whose_read_ends_after_the_suspensions_dial(
+        found: Vec<std::net::IpAddr>,
+    ) -> Result<usize> {
+        use std::sync::atomic::Ordering;
+
+        let (_relay_map, _relay_url, server) = test_utils::run_relay_server().await?;
+        let target = server.https_addr().expect("configured");
+        let (url, flows, _proxy) = slow_proxy(target, Duration::ZERO, 100).await;
+        let (interfaces, mut reads) = scripted_interfaces();
+        let suspensions = super::Suspensions::default();
+        let (inbox, datagrams, _recv, _actor) =
+            relay_actor_with(interfaces, suspensions.clone(), Default::default());
+        let flows_reach = |n: usize, within: Duration| {
+            let flows = flows.clone();
+            tokio::time::timeout(within, async move {
+                while flows.load(Ordering::SeqCst) < n {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+        };
+
+        reads
+            .recv()
+            .await
+            .expect("the relay actor's first read")
+            .send(vec![std::net::Ipv4Addr::LOCALHOST.into()])
+            .ok();
+        datagrams
+            .send(RelaySendItem {
+                remote_endpoint: SecretKey::from_bytes(&[2u8; 32]).public(),
+                url,
+                datagrams: Datagrams::from(&b"hello"[..]),
+            })
+            .await
+            .std_context("relay actor alive")?;
+        flows_reach(1, Duration::from_secs(2))
+            .await
+            .std_context("no first dial")?;
+        inbox
+            .send(RelayActorMessage::CheckConnectionAfterNetworkChange)
+            .await
+            .std_context("relay actor alive")?;
+        let wakes_read = reads.recv().await.expect("the wake's read");
+        suspensions.note();
+        flows_reach(2, Duration::from_secs(2))
+            .await
+            .std_context("the suspension left the dial alone")?;
+        wakes_read.send(found).ok();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        Ok(flows.load(Ordering::SeqCst))
+    }
+
+    /// A wake's read that ends after the suspension's dial started, on other interfaces than that
+    /// dial ran on, restarts it: from Wi-Fi to cellular, the dial on Wi-Fi is stale.
+    #[tokio::test]
+    #[traced_test]
+    async fn a_wakes_read_that_ends_after_the_suspensions_dial_on_other_interfaces_restarts_it()
+    -> Result {
+        let dials = a_wake_whose_read_ends_after_the_suspensions_dial(vec![
+            std::net::Ipv4Addr::new(10, 99, 0, 2).into(),
+        ])
+        .await?;
+        assert_eq!(
+            dials, 3,
+            "the wake's read of other interfaces left the dial alone"
+        );
+        Ok(())
+    }
+
+    /// A wake's read that ends after the suspension's dial started, on the interfaces that dial
+    /// ran on, leaves it alone.
+    #[tokio::test]
+    #[traced_test]
+    async fn a_wakes_read_that_ends_after_the_suspensions_dial_on_the_same_interfaces_leaves_it_alone()
+    -> Result {
+        let dials = a_wake_whose_read_ends_after_the_suspensions_dial(vec![
+            std::net::Ipv4Addr::LOCALHOST.into(),
+        ])
+        .await?;
+        assert_eq!(
+            dials, 2,
+            "the wake's read of the same interfaces restarted the dial"
+        );
+        Ok(())
+    }
+
+    /// A wake whose read ends, on other interfaces, before the actor handles the suspension: its
+    /// check restarts the dial, the suspension restarts it once more, and nothing after.
+    #[tokio::test]
+    #[traced_test]
+    async fn a_wakes_read_that_ends_before_the_suspension_restarts_the_dial_once_and_the_suspension_once()
+    -> Result {
+        use std::sync::atomic::Ordering;
+
+        let (_relay_map, _relay_url, server) = test_utils::run_relay_server().await?;
+        let target = server.https_addr().expect("configured");
+        let (url, flows, _proxy) = slow_proxy(target, Duration::ZERO, 100).await;
+        let (interfaces, mut reads) = scripted_interfaces();
+        let suspensions = super::Suspensions::default();
+        let (inbox, datagrams, _recv, _actor) =
+            relay_actor_with(interfaces, suspensions.clone(), Default::default());
+        let flows_reach = |n: usize, within: Duration| {
+            let flows = flows.clone();
+            tokio::time::timeout(within, async move {
+                while flows.load(Ordering::SeqCst) < n {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+        };
+
+        reads
+            .recv()
+            .await
+            .expect("the relay actor's first read")
+            .send(vec![std::net::Ipv4Addr::LOCALHOST.into()])
+            .ok();
+        datagrams
+            .send(RelaySendItem {
+                remote_endpoint: SecretKey::from_bytes(&[2u8; 32]).public(),
+                url,
+                datagrams: Datagrams::from(&b"hello"[..]),
+            })
+            .await
+            .std_context("relay actor alive")?;
+        flows_reach(1, Duration::from_secs(2))
+            .await
+            .std_context("no first dial")?;
+        inbox
+            .send(RelayActorMessage::CheckConnectionAfterNetworkChange)
+            .await
+            .std_context("relay actor alive")?;
+        reads
+            .recv()
+            .await
+            .expect("the wake's read")
+            .send(vec![std::net::Ipv4Addr::new(10, 99, 0, 2).into()])
+            .ok();
+        flows_reach(2, Duration::from_secs(2))
+            .await
+            .std_context("the wake's check left the dial alone")?;
+        suspensions.note();
+        flows_reach(3, Duration::from_secs(2))
+            .await
+            .std_context("the suspension left the dial alone")?;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(
+            flows.load(Ordering::SeqCst),
+            3,
+            "a dial after the suspension's"
+        );
+        Ok(())
+    }
+
+    /// A wake whose read ends after the suspension's dial connected, finding interfaces that do
+    /// not hold that connection's address, ends the connection: the dial ran on an address the
+    /// device no longer has.
+    #[tokio::test]
+    #[traced_test]
+    async fn a_wakes_read_that_ends_after_the_suspensions_dial_connected_checks_its_address()
+    -> Result {
+        use std::sync::atomic::Ordering;
+
+        use super::RelayConnectionState;
+
+        let (_relay_map, _relay_url, server) = test_utils::run_relay_server().await?;
+        let target = server.https_addr().expect("configured");
+        let (url, flows, _proxy) = slow_proxy(target, Duration::ZERO, 1).await;
+        let (interfaces, mut reads) = scripted_interfaces();
+        let suspensions = super::Suspensions::default();
+        let home = super::HomeRelayWatch::default();
+        home.set(url.clone(), RelayConnectionState::Connecting);
+        let (inbox, datagrams, _recv, _actor) =
+            relay_actor_with(interfaces, suspensions.clone(), home.clone());
+        let flows_reach = |n: usize, within: Duration| {
+            let flows = flows.clone();
+            tokio::time::timeout(within, async move {
+                while flows.load(Ordering::SeqCst) < n {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+        };
+
+        reads
+            .recv()
+            .await
+            .expect("the relay actor's first read")
+            .send(vec![std::net::Ipv4Addr::LOCALHOST.into()])
+            .ok();
+        datagrams
+            .send(RelaySendItem {
+                remote_endpoint: SecretKey::from_bytes(&[2u8; 32]).public(),
+                url,
+                datagrams: Datagrams::from(&b"hello"[..]),
+            })
+            .await
+            .std_context("relay actor alive")?;
+        flows_reach(1, Duration::from_secs(2))
+            .await
+            .std_context("no first dial")?;
+        inbox
+            .send(RelayActorMessage::CheckConnectionAfterNetworkChange)
+            .await
+            .std_context("relay actor alive")?;
+        let wakes_read = reads.recv().await.expect("the wake's read");
+        suspensions.note();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !home.get().is_some_and(|status| status.is_connected()) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .std_context("the suspension's dial did not connect")?;
+        wakes_read
+            .send(vec![std::net::Ipv4Addr::new(10, 99, 0, 2).into()])
+            .ok();
+        flows_reach(3, Duration::from_secs(1))
+            .await
+            .std_context("the wake's read of other interfaces left the connection alone")?;
         Ok(())
     }
 
