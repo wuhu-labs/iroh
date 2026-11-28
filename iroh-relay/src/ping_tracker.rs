@@ -26,6 +26,11 @@ struct PingInner {
     data: [u8; 8],
     deadline: Instant,
     sent_at: Instant,
+    /// Whether a [`PingTracker::check`] started this ping, rather than a periodic one.
+    by_check: bool,
+    /// The deadline of a periodic ping that a check brought in, to restore once the check is
+    /// answered.
+    periodic_deadline: Option<Instant>,
 }
 
 impl Default for PingTracker {
@@ -50,12 +55,18 @@ impl PingTracker {
     }
 
     /// Starts a new ping with an RTT-based timeout, unless one is outstanding: that ping, and its
-    /// deadline, which a [`Self::check`] may have brought in, stay, and nothing is to be sent.
+    /// deadline, which a [`Self::check`] may have brought in, stay, and nothing is to be sent. A
+    /// check's ping outstanding becomes the periodic one: only its pong answers it then, within
+    /// the periodic deadline once the check is answered.
     pub fn new_ping(&mut self) -> Option<[u8; 8]> {
-        if self.inner.is_some() {
+        let timeout = self.ping_timeout();
+        if let Some(inner) = &mut self.inner {
+            if inner.by_check {
+                inner.by_check = false;
+                inner.periodic_deadline = Some(inner.deadline.max(Instant::now() + timeout));
+            }
             return None;
         }
-        let timeout = self.ping_timeout();
         Some(self.new_ping_with_timeout(timeout))
     }
 
@@ -68,6 +79,8 @@ impl PingTracker {
             data: ping_data,
             deadline: now + timeout,
             sent_at: now,
+            by_check: false,
+            periodic_deadline: None,
         });
         ping_data
     }
@@ -91,25 +104,43 @@ impl PingTracker {
     /// the ping to send, if one is needed.
     ///
     /// Calls coalesce: a ping outstanding is not replaced, its deadline is only brought in to the
-    /// check's. The deadline is the [`Self::ping_timeout`] of the measured round trip, or
-    /// [`UNMEASURED_CHECK_TIMEOUT`] while none was measured.
+    /// check's until [`Self::answered`]. The deadline is the [`Self::ping_timeout`] of the
+    /// measured round trip, or [`UNMEASURED_CHECK_TIMEOUT`] while none was measured.
     pub fn check(&mut self) -> Option<[u8; 8]> {
         let timeout = match self.last_rtt {
             Some(_) => self.ping_timeout(),
             None => UNMEASURED_CHECK_TIMEOUT.min(self.max_timeout),
         };
         if let Some(inner) = &mut self.inner {
+            if !inner.by_check && inner.periodic_deadline.is_none() {
+                inner.periodic_deadline = Some(inner.deadline);
+            }
             inner.deadline = inner.deadline.min(Instant::now() + timeout);
             return None;
         }
-        Some(self.new_ping_with_timeout(timeout))
+        let data = self.new_ping_with_timeout(timeout);
+        if let Some(inner) = &mut self.inner {
+            inner.by_check = true;
+        }
+        Some(data)
     }
 
-    /// The connection showed it is alive some other way than by the pong, as by receiving
-    /// anything: the outstanding ping, if any, is no longer waited for. Its pong, if it comes,
-    /// measures no round trip.
-    pub fn answered(&mut self) {
-        self.inner = None;
+    /// The connection received something other than the pong: that answers a pending
+    /// [`Self::check`], not a periodic ping.
+    ///
+    /// A ping the check started is no longer waited for, and its data is returned, so a caller
+    /// that has not sent it yet need not; its pong, if it comes, measures no round trip. A
+    /// periodic ping the check brought in gets its own deadline back and still waits for its
+    /// pong.
+    pub fn answered(&mut self) -> Option<[u8; 8]> {
+        let inner = self.inner.as_mut()?;
+        if inner.by_check {
+            return self.inner.take().map(|inner| inner.data);
+        }
+        if let Some(deadline) = inner.periodic_deadline.take() {
+            inner.deadline = deadline;
+        }
+        None
     }
 
     /// Returns the timeout for the next ping.

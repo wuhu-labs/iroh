@@ -719,7 +719,6 @@ impl ActiveRelayActor {
             pong_pending: None,
             ping_pending: None,
             established: false,
-            checked: false,
             rate_limited: false,
             #[cfg(test)]
             test_pong: None,
@@ -859,13 +858,14 @@ impl ActiveRelayActor {
     /// Handles a message from the relay server.
     ///
     /// Any message answers a check, not only its pong: a socket that receives is not silent,
-    /// and under an upload the check's ping can wait long behind what the socket holds.
+    /// and under an upload the check's ping can wait long behind what the socket holds. A
+    /// check's ping not sent yet is then not sent. Only its pong answers a periodic ping.
     fn handle_relay_msg(&mut self, msg: RelayToClientMsg, state: &mut ConnectedRelayState) {
-        let answers_check = state.checked;
         self.handle_relay_msg_inner(msg, state);
-        if answers_check {
-            state.checked = false;
-            state.ping_tracker.answered();
+        if let Some(data) = state.ping_tracker.answered()
+            && state.ping_pending == Some(data)
+        {
+            state.ping_pending = None;
         }
     }
 
@@ -917,7 +917,6 @@ impl ActiveRelayActor {
                     self.dial_checks.established();
                 }
                 state.established = true;
-                state.checked = false;
             }
             RelayToClientMsg::Status(status) => match status {
                 Status::Healthy => info!("Relay server reports: {status}"),
@@ -970,7 +969,6 @@ impl ActiveRelayActor {
             }
             ActiveRelayMessage::CheckConnection { local_ips, .. } => match local_addr {
                 Some(addr) if local_ips.contains(&addr.ip()) => {
-                    state.checked = true;
                     if let Some(data) = state.ping_tracker.check() {
                         state.ping_pending = Some(data);
                     }
@@ -1101,9 +1099,6 @@ struct ConnectedRelayState {
     ///
     /// This is set to `true` once a pong was received from the server.
     established: bool,
-    /// Whether a [`ActiveRelayMessage::CheckConnection`] armed the ping deadline, and nothing
-    /// came from the relay since.
-    checked: bool,
     /// Whether the relay reported that it is rate-limiting this connection.
     ///
     /// Used to count each affected connection only once.
@@ -2453,6 +2448,43 @@ mod tests {
         );
     }
 
+    /// Something received other than the pong answers a check, not a periodic ping: a check's
+    /// own ping is dropped, with its data returned, and a periodic ping the check brought in gets
+    /// its own deadline back and still times out without its pong.
+    #[tokio::test]
+    async fn a_received_frame_answers_a_check_and_leaves_a_periodic_ping_to_its_pong() {
+        tokio::time::pause();
+        let mut tracker = PingTracker::default();
+
+        let checked = tracker.check().expect("no ping outstanding");
+        assert_eq!(tracker.answered(), Some(checked), "the check's ping is answered");
+        let res = tokio::time::timeout(Duration::from_secs(10), tracker.timeout()).await;
+        assert!(res.is_err(), "an answered check's ping timed out");
+
+        let started = tokio::time::Instant::now();
+        let _periodic = tracker.new_ping().expect("no ping outstanding");
+        assert_eq!(tracker.answered(), None, "a frame answered the periodic ping");
+        assert!(tracker.check().is_none(), "the periodic ping is outstanding");
+        assert_eq!(tracker.answered(), None, "a frame answered the periodic ping");
+        tracker.timeout().await;
+        let periodic = |elapsed: Duration| {
+            elapsed.abs_diff(Duration::from_secs(5)) < Duration::from_millis(10)
+        };
+        assert!(
+            periodic(started.elapsed()),
+            "the periodic ping's own deadline, after its check was answered: {:?}",
+            started.elapsed()
+        );
+
+        // A periodic tick while a check's ping is outstanding makes that ping the periodic one.
+        let started = tokio::time::Instant::now();
+        let _checked = tracker.check().expect("no ping outstanding");
+        assert!(tracker.new_ping().is_none(), "the check's ping is outstanding");
+        assert_eq!(tracker.answered(), None, "a frame answered the periodic ping");
+        tracker.timeout().await;
+        assert!(periodic(started.elapsed()), "{:?}", started.elapsed());
+    }
+
     #[tokio::test]
     async fn test_ping_tracker() {
         tokio::time::pause();
@@ -3364,6 +3396,296 @@ mod tests {
         .std_context("no redial within 3s of the check: it waited for the blocked send")?;
         info!("redialled {:?} after the check", started.elapsed());
         Ok(())
+    }
+
+    /// Without any check, a write blocked on a relay socket gone silent ends the connection at
+    /// the send timer, [`PING_INTERVAL`] after the write started, and the actor redials: the
+    /// bound on a relay that stopped taking what this end sends, with the socket full.
+    #[tokio::test]
+    #[traced_test]
+    async fn a_write_blocked_on_a_silent_socket_redials_at_the_send_timer() -> Result {
+        use std::sync::atomic::Ordering;
+
+        use super::RelayConnectionState;
+
+        let (_relay_map, _relay_url, server) = test_utils::run_relay_server().await?;
+        let target = server.https_addr().expect("configured");
+        let freeze = Arc::new(AtomicBool::new(false));
+        let (url, flows, _proxy) = freezing_proxy(target, freeze.clone()).await;
+        let (actor, channels) = test_actor(url.clone(), RelayMap::empty());
+        let home = actor.my_relay.clone();
+        home.set(url.clone(), RelayConnectionState::Connecting);
+        let _actor = AbortOnDropHandle::new(tokio::spawn(actor.run()));
+
+        let connected = async || {
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while !home.get().is_some_and(|status| status.is_connected()) {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+        };
+        connected().await.std_context("not connected")?;
+        // Let the first ping, sent on connecting, get its pong, so none is outstanding.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        freeze.store(true, Ordering::SeqCst);
+        let peer = SecretKey::from_bytes(&[7u8; 32]).public();
+        let item = RelaySendItem {
+            remote_endpoint: peer,
+            url: url.clone(),
+            datagrams: Datagrams::from(vec![0u8; 32 * 1024]),
+        };
+        // Upload until the actor stops taking datagrams: its send is blocked on the full socket.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let sent = tokio::time::timeout(
+                    Duration::from_millis(500),
+                    channels._send_datagrams.send(item.clone()),
+                );
+                if sent.await.is_err() {
+                    break;
+                }
+            }
+        })
+        .await
+        .std_context("the upload never blocked")?;
+        assert_eq!(flows.load(Ordering::SeqCst), 1);
+
+        // No check: the send timer of the blocked write is the bound.
+        let started = std::time::Instant::now();
+        tokio::time::timeout(Duration::from_secs(18), async {
+            while flows.load(Ordering::SeqCst) < 2 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .std_context("no redial within 18s of the blocked write")?;
+        let elapsed = started.elapsed();
+        info!("redialled {elapsed:?} after the write blocked");
+        assert!(
+            elapsed >= Duration::from_secs(10),
+            "redialled after {elapsed:?}: something other than the send timer"
+        );
+        Ok(())
+    }
+
+    /// A TCP forwarder to `target` whose first flow, once `cut` is set, still takes what the
+    /// client sends but passes none of it on, and keeps passing on what the relay sends; when the
+    /// relay closes, it holds the client's socket open. Later flows forward normally. Returns its
+    /// URL and a count of the flows it accepted.
+    async fn downlink_only_proxy(
+        target: std::net::SocketAddr,
+        cut: Arc<AtomicBool>,
+    ) -> (
+        RelayUrl,
+        Arc<std::sync::atomic::AtomicUsize>,
+        AbortOnDropHandle<()>,
+    ) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind proxy");
+        let url = format!("https://{}", listener.local_addr().unwrap())
+            .parse()
+            .unwrap();
+        let flows = Arc::new(AtomicUsize::new(0));
+        let counter = flows.clone();
+        let task = tokio::spawn(async move {
+            loop {
+                let (client, _) = listener.accept().await.expect("accept");
+                let first = counter.fetch_add(1, Ordering::SeqCst) == 0;
+                let relay = tokio::net::TcpStream::connect(target).await.expect("relay");
+                let cut = first.then(|| cut.clone());
+                let (mut client_read, mut client_write) = client.into_split();
+                let (mut relay_read, mut relay_write) = relay.into_split();
+                let held = cut.is_some();
+                tokio::spawn(async move {
+                    let mut chunk = vec![0u8; 16 * 1024];
+                    loop {
+                        let n = match client_read.read(&mut chunk).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => n,
+                        };
+                        if cut.as_ref().is_some_and(|c| c.load(Ordering::SeqCst)) {
+                            continue;
+                        }
+                        if relay_write.write_all(&chunk[..n]).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+                tokio::spawn(async move {
+                    tokio::io::copy(&mut relay_read, &mut client_write)
+                        .await
+                        .ok();
+                    if held {
+                        // Hold the client's socket open: it hears nothing more.
+                        std::future::pending::<()>().await;
+                    }
+                });
+            }
+        });
+        (url, flows, AbortOnDropHandle::new(task))
+    }
+
+    /// A relay path that still delivers what the relay sends, a peer's datagrams among them, but
+    /// no longer forwards what this end sends, and answers checks with those frames: the relay
+    /// server drops a client that does not answer its pings, the frames stop, and this end's
+    /// periodic ping, which they no longer postpone, goes unanswered and redials. That bound is
+    /// long, the server's ping interval and deadline, then ours, with no check after the
+    /// frames stop: this prints it.
+    #[tokio::test]
+    #[traced_test]
+    async fn a_relay_path_that_forwards_only_downlink_redials_once_the_relay_drops_the_client()
+    -> Result {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use super::RelayConnectionState;
+
+        let (_relay_map, relay_url, server) = test_utils::run_relay_server().await?;
+        let target = server.https_addr().expect("configured");
+        let cut = Arc::new(AtomicBool::new(false));
+        let (url, flows, _proxy) = downlink_only_proxy(target, cut.clone()).await;
+        let (actor, mut channels) = test_actor(url.clone(), RelayMap::empty());
+        let me = SecretKey::from_bytes(&[1u8; 32]).public();
+        let home = actor.my_relay.clone();
+        home.set(url.clone(), RelayConnectionState::Connecting);
+        let _actor = AbortOnDropHandle::new(tokio::spawn(actor.run()));
+        let received = Arc::new(AtomicUsize::new(0));
+        let _receiver = {
+            let received = received.clone();
+            let mut recv = std::mem::replace(&mut channels._recv_datagrams, mpsc::channel(1).1);
+            AbortOnDropHandle::new(tokio::spawn(async move {
+                while recv.recv().await.is_some() {
+                    received.fetch_add(1, Ordering::SeqCst);
+                }
+            }))
+        };
+
+        // A peer on the relay that streams datagrams to this end.
+        let (peer_send, peer_send_rx) = mpsc::channel(16);
+        let (peer_recv_tx, _peer_recv) = mpsc::channel(16);
+        let (_peer_prio, peer_prio_rx) = mpsc::channel(8);
+        let (_peer_inbox, peer_inbox_rx) = mpsc::channel(16);
+        let _peer = start_active_relay_actor(
+            SecretKey::from_bytes(&[9u8; 32]),
+            CancellationToken::new(),
+            relay_url.clone(),
+            peer_prio_rx,
+            peer_inbox_rx,
+            peer_send_rx,
+            peer_recv_tx,
+            Default::default(),
+            info_span!("streaming-peer"),
+        );
+        let _stream = AbortOnDropHandle::new(tokio::spawn(async move {
+            loop {
+                let item = RelaySendItem {
+                    remote_endpoint: me,
+                    url: relay_url.clone(),
+                    datagrams: Datagrams::from(vec![0u8; 100]),
+                };
+                if peer_send.send(item).await.is_err() {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }));
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !home.get().is_some_and(|status| status.is_connected())
+                || received.load(Ordering::SeqCst) == 0
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .std_context("not connected, or the peer's datagrams do not arrive")?;
+        cut.store(true, Ordering::SeqCst);
+        let started = std::time::Instant::now();
+        let before = received.load(Ordering::SeqCst);
+        let checks = {
+            let inbox = channels.inbox.clone();
+            AbortOnDropHandle::new(tokio::spawn(async move {
+                loop {
+                    let check = ActiveRelayMessage::CheckConnection {
+                        local_ips: vec![std::net::Ipv4Addr::LOCALHOST.into()],
+                        after_suspension: false,
+                    };
+                    if inbox.send(check).await.is_err() {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+            }))
+        };
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert_eq!(flows.load(Ordering::SeqCst), 1, "redialled while frames arrive");
+        assert!(
+            received.load(Ordering::SeqCst) > before,
+            "the peer's datagrams stopped arriving with the uplink"
+        );
+        // No more checks: the worst case, where only the periodic ping is left.
+        drop(checks);
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while flows.load(Ordering::SeqCst) < 2 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .std_context("no redial within 60s of the uplink going dead")?;
+        println!(
+            "uplink-dead relay path redialled {:?} after the uplink died",
+            started.elapsed()
+        );
+        Ok(())
+    }
+
+    /// A frame that answers a check whose ping is not written yet, its send waiting behind
+    /// another, leaves that ping unsent: no obsolete ping goes out, and the next check schedules
+    /// exactly one.
+    #[tokio::test]
+    async fn a_frame_that_answers_a_check_not_yet_written_leaves_its_ping_unsent() {
+        use super::ConnectedRelayState;
+        use iroh_relay::protos::relay::RelayToClientMsg;
+
+        let (mut actor, _channels) = undialable_actor();
+        let mut state = ConnectedRelayState {
+            ping_tracker: PingTracker::default(),
+            endpoints_present: Default::default(),
+            last_packet_src: None,
+            pong_pending: None,
+            ping_pending: None,
+            established: true,
+            rate_limited: false,
+            test_pong: None,
+        };
+        let local: std::net::SocketAddr = (std::net::Ipv4Addr::LOCALHOST, 4242).into();
+        let check = || ActiveRelayMessage::CheckConnection {
+            local_ips: vec![local.ip()],
+            after_suspension: false,
+        };
+        let frame = || RelayToClientMsg::EndpointGone(SecretKey::from_bytes(&[3u8; 32]).public());
+
+        actor
+            .handle_msg_while_connected(check(), &mut state, Some(local))
+            .expect("a check on the same interfaces");
+        assert!(state.ping_pending.is_some(), "the check's ping waits to be sent");
+        actor.handle_relay_msg(frame(), &mut state);
+        assert_eq!(state.ping_pending, None, "the answered check's ping is still to be sent");
+
+        actor
+            .handle_msg_while_connected(check(), &mut state, Some(local))
+            .expect("a check on the same interfaces");
+        let next = state.ping_pending.expect("the next check schedules a ping");
+        actor
+            .handle_msg_while_connected(check(), &mut state, Some(local))
+            .expect("a check on the same interfaces");
+        assert_eq!(state.ping_pending, Some(next), "a third check scheduled another ping");
     }
 
     /// A TCP proxy to `target` that passes what the client sends on at 100 KiB/s, and the
