@@ -16,6 +16,8 @@ use super::{ProbeReport, probes::Probe};
 #[cfg_attr(not(feature = "unstable-net-report"), allow(unreachable_pub))]
 #[non_exhaustive]
 pub struct Report {
+    /// A full report: it kept nothing of the last report, so no stay-with-home rule applied.
+    pub full: bool,
     /// A QAD IPv4 round trip completed.
     pub udp_v4: bool,
     /// A QAD IPv6 round trip completed.

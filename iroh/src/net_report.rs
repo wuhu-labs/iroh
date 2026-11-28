@@ -340,7 +340,10 @@ impl Client {
             have_v6: if_state.have_v6,
         };
 
-        let mut report = Report::default();
+        let mut report = Report {
+            full: do_full,
+            ..Default::default()
+        };
 
         // Start the reportgen client to start any needed probes
         let (actor, mut probe_rx) = reportgen::Client::new(
@@ -1194,6 +1197,7 @@ mod tests {
                 .await;
 
             assert!(r.has_udp(), "want UDP");
+            assert_eq!(r.full, i == 0, "only the first report is full");
             dbg!(&r);
             assert!(
                 !r.relay_latency.is_empty(),
