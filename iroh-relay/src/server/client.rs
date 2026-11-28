@@ -406,21 +406,8 @@ where
                     // reset the ping interval, we just received a message
                     ping_interval.reset();
                 }
-                // Second priority, sending regular packets
-                packet = self.packet_send_queue.recv() => {
-                    let packet = packet.ok_or_else(|| e!(RunError::HandleDropped))?;
-                    self.send_packet(packet)
-                        .await
-                        .map_err(|err| e!(RunError::PacketSend, err))?;
-                }
-                // Last priority, sending other message
-                message = self.message_send_queue.recv() => {
-                    let message = message.ok_or_else(|| e!(RunError::HandleDropped))?;
-                    trace!("send {message:?}");
-                    self.write_frame(message)
-                        .await
-                        .map_err(|err| e!(RunError::WriteFrame, err))?;
-                }
+                // The ping timers before the queues: a client that keeps taking a backlog we
+                // send it still has to answer our pings, or it is dropped.
                 _ = self.ping_tracker.timeout() => {
                     trace!("pong timed out");
                     break;
@@ -434,6 +421,21 @@ where
                             .await
                             .map_err(|err| e!(RunError::WriteFrame, err))?;
                     }
+                }
+                // Then sending regular packets
+                packet = self.packet_send_queue.recv() => {
+                    let packet = packet.ok_or_else(|| e!(RunError::HandleDropped))?;
+                    self.send_packet(packet)
+                        .await
+                        .map_err(|err| e!(RunError::PacketSend, err))?;
+                }
+                // Last priority, sending other message
+                message = self.message_send_queue.recv() => {
+                    let message = message.ok_or_else(|| e!(RunError::HandleDropped))?;
+                    trace!("send {message:?}");
+                    self.write_frame(message)
+                        .await
+                        .map_err(|err| e!(RunError::WriteFrame, err))?;
                 }
             }
 
@@ -740,6 +742,58 @@ mod tests {
 
         done.cancel();
         handle.await.std_context("join")?;
+        Ok(())
+    }
+
+    /// A client that takes a backlog of packets as fast as we write it, each write well inside
+    /// the write timeout, but sends nothing back (a relay path that forwards none of its
+    /// writes) is dropped once a ping goes unanswered: within the ping interval, its jitter and
+    /// the pong's deadline of the last frame it sent.
+    #[tokio::test(start_paused = true)]
+    #[traced_test]
+    async fn a_client_draining_a_backlog_that_never_pongs_is_dropped_within_the_ping_bound()
+    -> Result {
+        let (send_queue_s, send_queue_r) = mpsc::channel(10);
+        let (_message_s, message_r) = mpsc::channel(10);
+        let endpoint_id = SecretKey::from_bytes(&[3u8; 32]).public();
+        let (io, io_rw) = tokio::io::duplex(4096);
+        let mut io_rw = Conn::test(io_rw, Default::default());
+        let actor = Actor {
+            stream: RelayedStream::test(io),
+            timeout: Duration::from_secs(2),
+            packet_send_queue: send_queue_r,
+            message_send_queue: message_r,
+            guard: OnDisconnectGuard::empty(endpoint_id),
+            clients: Clients::default(),
+            client_counter: ClientCounter::default(),
+            ping_tracker: PingTracker::default(),
+            protocol_version: ProtocolVersion::V2,
+            rate_limited: None,
+            metrics: Arc::new(Metrics::default()),
+        };
+        let started = tokio::time::Instant::now();
+        let mut run = tokio::task::spawn(async move { actor.run(CancellationToken::new()).await });
+
+        let _backlog = AbortOnDropHandle::new(tokio::task::spawn(async move {
+            let packet = Packet {
+                src: endpoint_id,
+                data: Datagrams::from(&[0u8; 1000][..]),
+            };
+            while send_queue_s.send(packet.clone()).await.is_ok() {}
+        }));
+        // Reads a frame every 100 ms, answering none.
+        let _client = AbortOnDropHandle::new(tokio::task::spawn(async move {
+            while let Some(Ok(_)) = io_rw.next().await {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }));
+
+        let bound = PING_INTERVAL + Duration::from_secs(5) + Duration::from_secs(5);
+        tokio::time::timeout(bound + Duration::from_secs(1), &mut run)
+            .await
+            .std_context("the client still served after the ping bound")?
+            .std_context("join")?;
+        info!("dropped {:?} after connecting", started.elapsed());
         Ok(())
     }
 
