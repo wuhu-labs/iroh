@@ -4535,4 +4535,87 @@ mod tests {
         );
         Ok(())
     }
+
+    /// The nearer relay completes its upgrade and never answers a ping, while the app reports a
+    /// network change every 300 ms: each check's short deadline ends an attempt before its first
+    /// pong, which is recorded like a refusal, so home moves to the relay that answers, and the
+    /// failing relay is redialled at its backoff, not at the pace of the checks.
+    #[tokio::test]
+    #[traced_test]
+    async fn a_relay_that_never_answers_its_first_ping_loses_home_under_checks_every_300ms()
+    -> Result {
+        use std::sync::atomic::Ordering;
+
+        use crate::test_utils::relay_proxies::{pong_dropping_proxy, run_plain_relay_server};
+
+        let (relay_a, _server_a) = run_plain_relay_server().await?;
+        let target_a = SocketAddr::from((Ipv4Addr::LOCALHOST, relay_a.port().expect("port")));
+        let (url_a, flows_a, _proxy_a) = pong_dropping_proxy(target_a, 0).await;
+        let (_map_b, _url_b, server_b) = run_relay_server().await?;
+        let (url_b, _proxy_b) = delaying_proxy(
+            server_b.https_addr().expect("configured"),
+            Duration::from_millis(40),
+        )
+        .await;
+        let map = RelayMap::empty();
+        map.insert(
+            url_a.clone(),
+            Arc::new(RelayConfig::new(url_a.clone(), None)),
+        );
+        map.insert(
+            url_b.clone(),
+            Arc::new(RelayConfig::new(url_b.clone(), None)),
+        );
+        let ep = Endpoint::builder(presets::Minimal)
+            .relay_mode(RelayMode::Custom(map))
+            .ca_tls_config(CaTlsConfig::insecure_skip_verify())
+            .bind()
+            .await?;
+        let checks = {
+            let ep = ep.clone();
+            n0_future::task::AbortOnDropHandle::new(tokio::spawn(async move {
+                loop {
+                    ep.network_change().await;
+                    time::sleep(Duration::from_millis(300)).await;
+                }
+            }))
+        };
+        let home = || {
+            ep.home_relay_status()
+                .get()
+                .into_iter()
+                .next()
+                .filter(super::RelayStatus::is_connected)
+                .map(|status| status.url().clone())
+        };
+        let started = Instant::now();
+        time::timeout(Duration::from_secs(6), async {
+            while home().as_ref() != Some(&url_b) {
+                time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .std_context("home not on the relay that answers within 6s")?;
+        info!("home on the relay that answers after {:?}", started.elapsed());
+        assert!(
+            flows_a.load(Ordering::SeqCst) >= 1,
+            "the silent relay was dialled"
+        );
+        let a = ep
+            .relay_upgrade_failures()
+            .get()
+            .into_iter()
+            .find(|status| status.url() == &url_a)
+            .expect("the silent relay's attempt is recorded");
+        assert!(a.last_error().is_some() && !a.is_connected());
+
+        let before = flows_a.load(Ordering::SeqCst);
+        time::sleep(Duration::from_secs(5)).await;
+        let redials = flows_a.load(Ordering::SeqCst) - before;
+        info!("{redials} dials of the silent relay in 5s of checks every 300ms");
+        assert!(redials <= 5, "{redials} dials of the silent relay in 5s");
+        assert_eq!(home().as_ref(), Some(&url_b), "home moved back");
+        drop(checks);
+        Ok(())
+    }
 }
