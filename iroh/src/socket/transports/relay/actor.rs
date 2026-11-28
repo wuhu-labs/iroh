@@ -179,6 +179,24 @@ struct ActiveRelayActor {
     suspended: watch::Receiver<u64>,
 }
 
+/// The local IPs a connection check finds, read from the interfaces.
+async fn local_ips() -> Vec<IpAddr> {
+    #[cfg(not(wasm_browser))]
+    {
+        interfaces::State::new()
+            .await
+            .interfaces
+            .values()
+            .flat_map(|netif| netif.addrs())
+            .map(|ipnet| ipnet.addr())
+            .collect()
+    }
+    // In browsers, we don't have this information. This will do the right thing
+    // in the ActiveRelayActor, though.
+    #[cfg(wasm_browser)]
+    Vec::new()
+}
+
 /// Remembers the last connection check that made the actor dial at once, by restarting a dial
 /// or ending a backoff, since a connection to the relay was established: later checks on the
 /// same network leave the dial to finish within its budget and the backoff to run.
@@ -193,9 +211,8 @@ struct ActiveRelayActor {
 /// suspension can kill a dial's socket without moving the wall clock far.
 #[derive(Debug, Default)]
 struct DialChecks {
-    /// When the last check that acted ran, and the interfaces it found, sorted: none yet when a
-    /// suspension acted, until the first check after it.
-    acted: Option<(SystemTime, Option<Vec<IpAddr>>)>,
+    /// When the last check that acted ran, and the interfaces it found, sorted.
+    acted: Option<(SystemTime, Vec<IpAddr>)>,
     /// Whether an [`ActiveRelayMessage::Retry`] ended a backoff since a connection was
     /// established.
     retried: bool,
@@ -229,34 +246,29 @@ impl DialChecks {
     ///
     /// It acts unless a check acted less than [`DIAL_CHECK_WINDOW`] ago on the same interfaces
     /// and this check is not `forced`: the last dial presents credentials the relay map no
-    /// longer holds. The first check after a suspension acted supplies the interfaces the
-    /// suspension's dial runs on, and does not act.
+    /// longer holds.
     fn acts(&mut self, now: SystemTime, mut local_ips: Vec<IpAddr>, forced: bool) -> bool {
         local_ips.sort();
         local_ips.dedup();
-        if !forced
-            && let Some((acted, ips)) = &mut self.acted
-            && now
+        if !forced && let Some((acted, ips)) = &self.acted {
+            let young = now
                 .duration_since(*acted)
-                .is_ok_and(|age| age < DIAL_CHECK_WINDOW)
-        {
-            match ips {
-                None => {
-                    *ips = Some(local_ips);
-                    return false;
-                }
-                Some(ips) if *ips == local_ips => return false,
-                Some(_) => {}
+                .is_ok_and(|age| age < DIAL_CHECK_WINDOW);
+            if young && *ips == local_ips {
+                return false;
             }
         }
-        self.acted = Some((now, Some(local_ips)));
+        self.acted = Some((now, local_ips));
         true
     }
 
-    /// A suspension made the actor dial at once at `now`, on interfaces no check found yet:
-    /// the check the caller sends beside it supplies them.
-    fn suspended(&mut self, now: SystemTime) {
-        self.acted = Some((now, None));
+    /// A suspension made the actor dial at once at `now`, on the `local_ips` it read just before
+    /// the dial: like a check that acted, so the check the caller sends beside it leaves that
+    /// dial alone on the same interfaces and restarts it on others.
+    fn suspended(&mut self, now: SystemTime, mut local_ips: Vec<IpAddr>) {
+        local_ips.sort();
+        local_ips.dedup();
+        self.acted = Some((now, local_ips));
     }
 }
 
@@ -543,7 +555,8 @@ impl ActiveRelayActor {
                 }
                 Ok(()) = self.suspended.changed() => {
                     debug!("The device was suspended, ending backoff.");
-                    self.dial_checks.suspended(SystemTime::now());
+                    let local_ips = local_ips().await;
+                    self.dial_checks.suspended(SystemTime::now(), local_ips);
                     return true;
                 }
                 msg = self.inbox.recv() => {
@@ -713,7 +726,8 @@ impl ActiveRelayActor {
                 }
                 Ok(()) = self.suspended.changed() => {
                     debug!("The device was suspended, restarting dial.");
-                    self.dial_checks.suspended(SystemTime::now());
+                    let local_ips = local_ips().await;
+                    self.dial_checks.suspended(SystemTime::now(), local_ips);
                     dialing_fut.set(self.dial_relay());
                 }
                 msg = self.inbox.recv() => {
@@ -1847,19 +1861,7 @@ impl RelayActor {
     /// Sends a [`ActiveRelayMessage::CheckConnection`] to all active relays with current
     /// local IPs.
     async fn send_check_connection(&self) {
-        #[cfg(not(wasm_browser))]
-        let ifs = interfaces::State::new().await;
-        #[cfg(not(wasm_browser))]
-        let local_ips: Vec<_> = ifs
-            .interfaces
-            .values()
-            .flat_map(|netif| netif.addrs())
-            .map(|ipnet| ipnet.addr())
-            .collect();
-        // In browsers, we don't have this information. This will do the right thing
-        // in the ActiveRelayActor, though.
-        #[cfg(wasm_browser)]
-        let local_ips = Vec::new();
+        let local_ips = local_ips().await;
         let send_futs = self.active_relays.values().map(|handle| {
             let local_ips = local_ips.clone();
             async move {
@@ -3766,6 +3768,70 @@ mod tests {
         );
     }
 
+    /// The dial a suspension starts runs on the interfaces the actor read just before it: a check
+    /// that finds other interfaces restarts it, one that finds those leaves it alone.
+    #[tokio::test]
+    #[traced_test]
+    async fn a_suspensions_dial_runs_on_the_interfaces_the_actor_read_before_it() -> Result {
+        use std::sync::atomic::Ordering;
+
+        use super::RelayConnectionState;
+
+        let (_relay_map, _relay_url, server) = test_utils::run_relay_server().await?;
+        let target = server.https_addr().expect("configured");
+        let (url, flows, _proxy) = slow_proxy(target, Duration::ZERO, 100).await;
+        let (mut actor, channels) = test_actor(url.clone(), RelayMap::empty());
+        let suspensions = super::Suspensions::default();
+        actor.suspended = suspensions.watch();
+        actor
+            .my_relay
+            .set(url.clone(), RelayConnectionState::Connecting);
+        let _actor = AbortOnDropHandle::new(tokio::spawn(actor.run()));
+        let flows_reach = |n: usize, within: Duration| {
+            let flows = flows.clone();
+            tokio::time::timeout(within, async move {
+                while flows.load(Ordering::SeqCst) < n {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+        };
+        let check = async |local_ips: Vec<std::net::IpAddr>| {
+            channels
+                .inbox
+                .send(ActiveRelayMessage::CheckConnection { local_ips })
+                .await
+                .ok();
+        };
+        let read = super::local_ips().await;
+        let other: Vec<std::net::IpAddr> = vec![std::net::Ipv4Addr::new(10, 99, 0, 2).into()];
+        assert!(!read.contains(&other[0]));
+
+        flows_reach(1, Duration::from_secs(2))
+            .await
+            .std_context("no first dial")?;
+        suspensions.note();
+        flows_reach(2, Duration::from_secs(2))
+            .await
+            .std_context("the suspension left the dial alone")?;
+        check(other).await;
+        flows_reach(3, Duration::from_secs(1))
+            .await
+            .std_context("a check on other interfaces left the suspension's dial alone")?;
+
+        suspensions.note();
+        flows_reach(4, Duration::from_secs(2))
+            .await
+            .std_context("the second suspension left the dial alone")?;
+        check(read).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(
+            flows.load(Ordering::SeqCst),
+            4,
+            "a check on the interfaces the actor read restarted the suspension's dial"
+        );
+        Ok(())
+    }
+
     /// Without any check, a write blocked on a relay socket gone silent ends the connection at
     /// the send timer, [`PING_INTERVAL`] after the write started, and the actor redials: the
     /// bound on a relay that stopped taking what this end sends, with the socket full.
@@ -4200,10 +4266,10 @@ mod tests {
         Ok(())
     }
 
-    /// The dial a suspension started runs on interfaces the first check after it supplies: that
-    /// check leaves it alone, and a later one on other interfaces restarts it.
+    /// A suspension records the interfaces the actor read before its dial: a check that finds
+    /// the same leaves that dial alone, one that finds others restarts it.
     #[test]
-    fn the_first_check_after_a_suspension_supplies_its_interfaces_and_a_later_change_acts() {
+    fn a_suspension_records_the_interfaces_read_before_its_dial_and_a_check_on_others_acts() {
         use super::{DialChecks, SystemTime};
 
         let wifi: Vec<std::net::IpAddr> = vec![std::net::Ipv4Addr::new(192, 168, 1, 2).into()];
@@ -4212,30 +4278,25 @@ mod tests {
         let ms = Duration::from_millis(1);
 
         let mut checks = DialChecks::default();
-        checks.suspended(t);
+        checks.suspended(t, wifi.clone());
         assert!(
             !checks.acts(t + 800 * ms, wifi.clone(), false),
-            "the check the wake sent beside the suspension"
+            "the check the wake sent beside the suspension, same interfaces"
         );
         assert!(
-            !checks.acts(t + 1_000 * ms, wifi.clone(), false),
-            "same interfaces again"
-        );
-        assert!(
-            checks.acts(t + 2_000 * ms, cell.clone(), false),
+            checks.acts(t + 1_000 * ms, cell.clone(), false),
             "other interfaces"
         );
 
         let mut checks = DialChecks::default();
-        assert!(checks.acts(t, wifi.clone(), false), "no check acted yet");
-        checks.suspended(t + 100 * ms);
+        checks.suspended(t, wifi.clone());
         assert!(
-            !checks.acts(t + 200 * ms, cell.clone(), false),
-            "the first check after a suspension, whatever an earlier check found"
+            checks.acts(t + 800 * ms, cell.clone(), false),
+            "the first check after the suspension, on other interfaces"
         );
         assert!(
-            checks.acts(t + 300 * ms, wifi, false),
-            "a later change from what it found"
+            !checks.acts(t + 1_000 * ms, cell, false),
+            "the same interfaces as that check"
         );
     }
 
