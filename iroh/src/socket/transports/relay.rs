@@ -25,7 +25,7 @@ pub(crate) use self::actor::{
     Config as RelayActorConfig, HomeRelayWatch, RelayConnectionFailure, RelayConnectionState,
     RelayUpgradeFailures,
 };
-use self::actor::{RelayActor, RelayActorMessage, RelayRecvDatagram, RelaySendItem};
+use self::actor::{RelayActor, RelayActorMessage, RelayRecvDatagram, RelaySendItem, Suspensions};
 
 type RelayAddrWatcher =
     n0_watcher::Map<n0_watcher::Direct<Option<RelayStatus>>, Option<(RelayUrl, EndpointId)>>;
@@ -42,6 +42,7 @@ pub(crate) struct RelayTransport {
     _actor_handle: AbortOnDropHandle<()>,
     my_relay: HomeRelayWatch,
     my_endpoint_id: EndpointId,
+    suspensions: Suspensions,
 }
 
 impl std::fmt::Display for RelayTransport {
@@ -60,6 +61,7 @@ impl RelayTransport {
 
         let my_endpoint_id = config.secret_key.public();
         let my_relay = config.my_relay.clone();
+        let suspensions = config.suspensions.clone();
 
         let relay_actor = RelayActor::new(config, relay_datagram_recv_tx, cancel_token);
 
@@ -80,6 +82,7 @@ impl RelayTransport {
             _actor_handle: actor_handle,
             my_relay,
             my_endpoint_id,
+            suspensions,
         }
     }
 
@@ -227,6 +230,7 @@ impl RelayTransport {
     pub(super) fn create_network_change_sender(&self) -> RelayNetworkChangeSender {
         RelayNetworkChangeSender {
             sender: self.actor_sender.clone(),
+            suspensions: self.suspensions.clone(),
         }
     }
 
@@ -256,6 +260,7 @@ impl RelayTransport {
 #[derive(Debug)]
 pub(super) struct RelayNetworkChangeSender {
     sender: mpsc::Sender<RelayActorMessage>,
+    suspensions: Suspensions,
 }
 
 impl RelayNetworkChangeSender {
@@ -265,11 +270,16 @@ impl RelayNetworkChangeSender {
         });
     }
 
-    /// Triggers an immediate health check on relay connections after a network change.
+    /// Triggers an immediate health check on relay connections after a network change, after
+    /// a suspension of the device if `after_suspension`.
+    ///
+    /// The suspension is noted before the check is sent, so a check this drops on a full
+    /// mailbox does not lose it: the next check each relay actor handles takes it in.
     pub(super) fn check_connection_after_network_change(&self, after_suspension: bool) {
-        self.send_relay_actor(RelayActorMessage::CheckConnectionAfterNetworkChange {
-            after_suspension,
-        });
+        if after_suspension {
+            self.suspensions.note();
+        }
+        self.send_relay_actor(RelayActorMessage::CheckConnectionAfterNetworkChange);
     }
 
     pub(super) fn rebind(&self) -> io::Result<()> {
@@ -444,6 +454,7 @@ mod tests {
         let config = RelayActorConfig {
             my_relay: HomeRelayWatch::default(),
             upgrade_failures: Default::default(),
+            suspensions: Default::default(),
             secret_key: SecretKey::from_bytes(&[7u8; 32]),
             dns_resolver: DnsResolver::new(),
             proxy_url: None,
@@ -595,5 +606,71 @@ mod tests {
                 "empty queue must not self-wake"
             );
         }
+    }
+
+    /// A check after a suspension that a full relay actor mailbox drops is not lost: the next
+    /// check a relay actor handles takes the suspension in, so the dial a plain check started a
+    /// moment ago on the same interfaces is restarted, which the plain checks ahead of it in the
+    /// mailbox leave alone.
+    #[tokio::test]
+    #[n0_tracing_test::traced_test]
+    async fn a_suspension_whose_check_a_full_mailbox_drops_still_restarts_a_check_started_dial() {
+        // A relay that accepts every flow and never answers it: each dial stays in flight.
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind");
+        let url: RelayUrl = format!("http://{}", listener.local_addr().unwrap())
+            .parse()
+            .unwrap();
+        let flows = Arc::new(AtomicUsize::new(0));
+        let _relay = {
+            let flows = flows.clone();
+            AbortOnDropHandle::new(task::spawn(async move {
+                let mut held = Vec::new();
+                while let Ok((flow, _)) = listener.accept().await {
+                    flows.fetch_add(1, Ordering::SeqCst);
+                    held.push(flow);
+                }
+            }))
+        };
+        let flows_reach = |n: usize, within: Duration| {
+            let flows = flows.clone();
+            tokio::time::timeout(within, async move {
+                while flows.load(Ordering::SeqCst) < n {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+        };
+
+        let (transport, _recv) = test_relay_transport();
+        let network_changes = transport.create_network_change_sender();
+        // A datagram for a peer on that relay starts its actor, which dials.
+        transport
+            .relay_datagram_send_channel
+            .send(RelaySendItem {
+                remote_endpoint: SecretKey::from_bytes(&[8u8; 32]).public(),
+                url: url.clone(),
+                datagrams: Datagrams::from(&b"hello"[..]),
+            })
+            .await
+            .expect("relay actor alive");
+        flows_reach(1, Duration::from_secs(2))
+            .await
+            .expect("no first dial");
+        network_changes.check_connection_after_network_change(false);
+        flows_reach(2, Duration::from_secs(2))
+            .await
+            .expect("the check did not restart the first dial");
+
+        // Checks faster than the relay actor takes them, until its mailbox is full, then the
+        // check after a suspension, which the full mailbox drops.
+        for _ in 0..300 {
+            network_changes.check_connection_after_network_change(false);
+        }
+        network_changes.check_connection_after_network_change(true);
+        assert!(logs_contain("dropping message for relay actor, channel is full"));
+        flows_reach(3, Duration::from_secs(3))
+            .await
+            .expect("the dropped suspension left the check-started dial alone");
     }
 }
