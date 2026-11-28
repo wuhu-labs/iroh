@@ -741,11 +741,19 @@ enum UpdateReason {
     LinkChangeMajor,
     LinkChangeMinor,
     RelayMapChange,
+    /// A relay's connection failed before it was established, for the first time since it
+    /// last connected: a report may move the home relay off it.
+    RelayUpgradeFailed,
 }
 
 impl UpdateReason {
     fn is_major(self) -> bool {
-        matches!(self, Self::LinkChangeMajor | Self::RelayMapChange)
+        // A report after a relay's first failed upgrade probes every relay: an incremental
+        // report may probe none, and leave the home on the failing relay.
+        matches!(
+            self,
+            Self::LinkChangeMajor | Self::RelayMapChange | Self::RelayUpgradeFailed
+        )
     }
 }
 
@@ -1318,7 +1326,7 @@ impl EndpointInner {
     }
 
     #[cfg(all(test, with_crypto_provider))]
-    async fn force_network_change(&self, is_major: bool) {
+    pub(crate) async fn force_network_change(&self, is_major: bool) {
         self.actor_sender
             .send(ActorMessage::ForceNetworkChange(is_major))
             .await
@@ -1526,6 +1534,8 @@ impl Actor {
         let mut portmap_watcher_closed = false;
 
         let mut net_report_watcher = self.sock.net_report.watch();
+        let mut upgrade_failures_watcher = self.sock.upgrade_failures.watch();
+        let mut failing: BTreeSet<RelayUrl> = upgrade_failures_watcher.get().into_keys().collect();
 
         // ensure we are doing an initial publish of our addresses
         self.sock.publish_my_addr();
@@ -1589,6 +1599,19 @@ impl Actor {
                         Err(_) => {
                             warn!("net report watcher stopped");
                         }
+                    }
+                }
+                failures = upgrade_failures_watcher.updated() => {
+                    let Ok(failures) = failures else {
+                        continue;
+                    };
+                    let now: BTreeSet<RelayUrl> = failures.into_keys().collect();
+                    let first_failure = now.difference(&failing).next().is_some();
+                    failing = now;
+                    if first_failure {
+                        // Once per relay until it connects again: an update of a relay that
+                        // failed before runs no report, so a relay failing for good cannot spin.
+                        self.re_stun(UpdateReason::RelayUpgradeFailed);
                     }
                 }
                 reason = self.direct_addr_done_rx.recv() => {

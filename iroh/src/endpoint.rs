@@ -4416,4 +4416,123 @@ mod tests {
         );
         Ok(())
     }
+
+    /// A TCP forwarder to `target` that holds each chunk the relay sends for `delay`, so the
+    /// relay behind it probes slower than one reached directly.
+    async fn delaying_proxy(
+        target: SocketAddr,
+        delay: Duration,
+    ) -> (RelayUrl, n0_future::task::AbortOnDropHandle<()>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let url = format!("https://{}", listener.local_addr().unwrap())
+            .parse()
+            .unwrap();
+        let task = tokio::spawn(async move {
+            loop {
+                let (client, _) = listener.accept().await.unwrap();
+                let Ok(relay) = tokio::net::TcpStream::connect(target).await else {
+                    continue;
+                };
+                let (mut client_read, mut client_write) = client.into_split();
+                let (mut relay_read, mut relay_write) = relay.into_split();
+                tokio::spawn(async move {
+                    tokio::io::copy(&mut client_read, &mut relay_write)
+                        .await
+                        .ok();
+                });
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 16 * 1024];
+                    loop {
+                        let n = match relay_read.read(&mut buf).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => n,
+                        };
+                        time::sleep(delay).await;
+                        if client_write.write_all(&buf[..n]).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        (url, n0_future::task::AbortOnDropHandle::new(task))
+    }
+
+    /// The nearer relay answers probes and refuses every connection. Its first refusal runs a
+    /// report, with no change to the relay map, and the endpoint moves home to the relay that
+    /// admits it; later reports, which still find the refusing relay nearer, leave it there.
+    #[tokio::test]
+    #[traced_test]
+    async fn a_home_relay_that_refuses_connections_loses_home_to_one_that_admits_without_a_map_change()
+    -> Result {
+        #[derive(Debug)]
+        struct Refuse;
+
+        impl iroh_relay::server::AccessControl for Refuse {
+            async fn on_connect(&self, _: &iroh_relay::server::ClientRequest) -> Access {
+                Access::Deny { reason: None }
+            }
+        }
+
+        let (_map_a, url_a, _server_a) =
+            run_relay_server_with_access(false, Arc::new(Refuse)).await?;
+        let (_map_b, _url_b, server_b) = run_relay_server().await?;
+        let (url_b, _proxy) = delaying_proxy(
+            server_b.https_addr().expect("configured"),
+            Duration::from_millis(40),
+        )
+        .await;
+        let map = RelayMap::empty();
+        map.insert(
+            url_a.clone(),
+            Arc::new(RelayConfig::new(url_a.clone(), None)),
+        );
+        map.insert(
+            url_b.clone(),
+            Arc::new(RelayConfig::new(url_b.clone(), None)),
+        );
+        let ep = Endpoint::builder(presets::Minimal)
+            .relay_mode(RelayMode::Custom(map))
+            .ca_tls_config(CaTlsConfig::insecure_skip_verify())
+            .bind()
+            .await?;
+        let home = || {
+            ep.home_relay_status()
+                .get()
+                .into_iter()
+                .next()
+                .filter(super::RelayStatus::is_connected)
+                .map(|status| status.url().clone())
+        };
+        let started = Instant::now();
+        time::timeout(Duration::from_secs(3), async {
+            while home().as_ref() != Some(&url_b) {
+                time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .std_context("home not on the admitting relay within 3s")?;
+        info!("home on the admitting relay after {:?}", started.elapsed());
+        let failures = ep.relay_upgrade_failures().get();
+        let a = failures
+            .iter()
+            .find(|status| status.url() == &url_a)
+            .expect("the refusing relay was home first, and its refusal is recorded");
+        assert!(a.last_error().is_some() && !a.is_connected());
+
+        for _ in 0..3 {
+            ep.inner.force_network_change(false).await;
+            time::sleep(Duration::from_millis(500)).await;
+            assert_eq!(home().as_ref(), Some(&url_b), "a later report moved home");
+        }
+        assert!(
+            ep.metrics().net_report.reports.get() >= 4,
+            "the later reports ran"
+        );
+        Ok(())
+    }
 }
