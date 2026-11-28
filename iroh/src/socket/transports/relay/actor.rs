@@ -1382,6 +1382,12 @@ pub(super) struct RelayActor {
     active_relays: BTreeMap<RelayUrl, ActiveRelayHandle>,
     /// The tasks for the [`ActiveRelayActor`]s in `active_relays` above.
     active_relay_tasks: JoinSet<()>,
+    /// The reads of the interfaces for connection checks, which run beside the loop, so a hung
+    /// one stalls no message and no dial.
+    check_reads: JoinSet<Sample>,
+    /// The read of the newest sample sent in a connection check: a read that ends after a newer
+    /// one's check is dropped.
+    last_check_read: u64,
     cancel_token: CancellationToken,
 }
 
@@ -1689,6 +1695,8 @@ impl RelayActor {
             relay_datagram_recv_queue,
             active_relays: Default::default(),
             active_relay_tasks: JoinSet::new(),
+            check_reads: JoinSet::new(),
+            last_check_read: 0,
             cancel_token,
         }
     }
@@ -1718,6 +1726,12 @@ impl RelayActor {
                 Some(res) = self.active_relay_tasks.join_next() => {
                     log_active_relay_task_result(res);
                     self.reap_active_relays();
+                }
+                Some(res) = self.check_reads.join_next() => {
+                    if let Ok(sample) = res {
+                        let token = self.cancel_token.child_token();
+                        token.run_until_cancelled(self.send_check_connection(sample)).await;
+                    }
                 }
                 msg = receiver.recv() => {
                     let Some(msg) = msg else {
@@ -1765,10 +1779,10 @@ impl RelayActor {
                 self.on_network_change(report).await;
             }
             RelayActorMessage::MaybeCloseRelaysOnRebind => {
-                self.maybe_close_relays_on_rebind().await;
+                self.maybe_close_relays_on_rebind();
             }
             RelayActorMessage::CheckConnectionAfterNetworkChange => {
-                self.send_check_connection().await;
+                self.start_check_connection();
             }
             RelayActorMessage::Retry(url) => {
                 if let Some(handle) = self.active_relays.get(&url) {
@@ -1971,15 +1985,26 @@ impl RelayActor {
     /// Called in response to a rebind, any relay connection originating from an address
     /// that's not known to be currently a local IP address should be closed.  All the other
     /// relay connections are pinged.
-    async fn maybe_close_relays_on_rebind(&mut self) {
-        self.send_check_connection().await;
+    fn maybe_close_relays_on_rebind(&mut self) {
+        self.start_check_connection();
         self.log_active_relay();
     }
 
-    /// Sends a [`ActiveRelayMessage::CheckConnection`] to all active relays with current
-    /// local IPs.
-    async fn send_check_connection(&self) {
-        let sample = self.config.interfaces.read().await;
+    /// Starts a read of the local IPs beside the loop, whose sample
+    /// [`Self::send_check_connection`] sends once it ends.
+    fn start_check_connection(&mut self) {
+        let interfaces = self.config.interfaces.clone();
+        self.check_reads
+            .spawn(async move { interfaces.read().await });
+    }
+
+    /// Sends a [`ActiveRelayMessage::CheckConnection`] with `sample` to all active relays,
+    /// unless a newer read's check went first.
+    async fn send_check_connection(&mut self, sample: Sample) {
+        if sample.read <= self.last_check_read {
+            return;
+        }
+        self.last_check_read = sample.read;
         let send_futs = self.active_relays.values().map(|handle| {
             let sample = sample.clone();
             async move {
@@ -4423,7 +4448,8 @@ mod tests {
     /// datagram, which dials.
     #[tokio::test]
     #[traced_test]
-    async fn a_relay_actor_dials_for_a_datagram_while_a_wakes_read_of_the_interfaces_hangs() -> Result {
+    async fn a_relay_actor_dials_for_a_datagram_while_a_wakes_read_of_the_interfaces_hangs()
+    -> Result {
         use std::sync::atomic::Ordering;
 
         let (_relay_map, _relay_url, server) = test_utils::run_relay_server().await?;
