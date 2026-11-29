@@ -330,7 +330,8 @@ impl DialChecks {
 
     /// Whether a retry ends the backoff: the first since a connection was established that
     /// came during a backoff. Only [`ActiveRelayActor::sleep_backoff`] asks, so a retry that
-    /// came during a dial takes nothing from the backoff after it.
+    /// came during a dial takes nothing from the backoff after it; nor does one that ends a
+    /// backoff because the relay map holds a replaced token, which does not ask.
     fn retry(&mut self) -> bool {
         !std::mem::replace(&mut self.retried, true)
     }
@@ -632,8 +633,18 @@ impl ActiveRelayActor {
     /// dial can fail before it gets to them: a check ends the backoff if
     /// [`DialChecks::acts`].
     ///
+    /// A backoff after a dial that presented other credentials than the relay map holds now does
+    /// not wait at all, and a retry ends one whatever [`DialChecks::retry`] says: the token was
+    /// replaced, say because the relay denied the old one, and the next dial presents the new one.
+    ///
     /// Returns `false` if the actor should shut down instead of retrying.
     async fn sleep_backoff(&mut self, delay: Duration) -> bool {
+        if self.token_replaced() && !self.stop_token.is_cancelled() {
+            debug!(
+                "The relay map holds other credentials than the last dial presented, no backoff."
+            );
+            return true;
+        }
         let sleep = time::sleep(delay);
         tokio::pin!(sleep);
         loop {
@@ -674,6 +685,10 @@ impl ActiveRelayActor {
                             debug!("Same network as a recent check that ended a wait, backing off.");
                         }
                         Some(Nudge::Retry) => {
+                            if self.token_replaced() {
+                                debug!("Retry asked for with credentials the last dial did not present, ending backoff.");
+                                return true;
+                            }
                             if self.dial_checks.retry() {
                                 debug!("Retry asked for, ending backoff.");
                                 return true;
@@ -869,12 +884,17 @@ impl ActiveRelayActor {
     /// on that read or a newer one, unless the relay map holds other credentials than that dial
     /// presents; otherwise as [`DialChecks::acts`] says.
     fn check_acts(&mut self, sample: Sample) -> bool {
-        let forced = self.dial_token != self.current_token();
+        let forced = self.token_replaced();
         if !forced && sample.read <= self.dial_read {
             debug!("A check of interfaces the last dial ran on, leaving it alone.");
             return false;
         }
         self.dial_checks.acts(SystemTime::now(), sample.ips, forced)
+    }
+
+    /// Whether the relay map holds another auth token for this relay than the last dial presented.
+    fn token_replaced(&self) -> bool {
+        self.dial_token != self.current_token()
     }
 
     /// The auth token the relay map holds for this relay now.
@@ -1527,9 +1547,19 @@ impl RelayConnectionFailure {
     }
 }
 
-/// Returns the reason if `error` was caused by the relay server denying our authentication.
+/// Returns the reason if `error` was caused by the relay server denying our authentication:
+/// the reason its access check after the handshake gave, or `401 Unauthorized` if it refused the
+/// upgrade.
 fn auth_denied_reason(error: &RelayConnectionError) -> Option<&str> {
     match error {
+        RelayConnectionError::Dial {
+            source:
+                DialError::Connect {
+                    source: ConnectError::Unauthorized { .. },
+                    ..
+                },
+            ..
+        } => Some("401 Unauthorized"),
         RelayConnectionError::Dial {
             source:
                 DialError::Connect {

@@ -341,7 +341,14 @@ impl ClientBuilder {
                     "impossible: CLIENT_AUTH_HEADER isn't a disallowed header value for websockets",
                 );
         }
-        let (conn, response) = builder.connect_on(stream).await.anyerr()?;
+        let (conn, response) = match builder.connect_on(stream).await {
+            Ok(connected) => connected,
+            // The relay's upgrade gate refused the request.
+            Err(tokio_websockets::Error::Upgrade(
+                tokio_websockets::upgrade::Error::DidNotSwitchProtocols(401),
+            )) => return Err(e!(ConnectError::Unauthorized)),
+            Err(err) => Err(err).anyerr()?,
+        };
 
         n0_error::ensure!(
             response.status() == hyper::StatusCode::SWITCHING_PROTOCOLS,

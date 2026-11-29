@@ -1738,7 +1738,8 @@ impl Endpoint {
     /// Only that relay's connection is touched: no other relay's dial or connection, and no
     /// network change. One retry per failure episode ends a backoff, until a connection to the
     /// relay is established; later ones leave the backoff to run, so repeated calls do not
-    /// defeat it. Nothing happens if the endpoint has no connection to `relay` in progress, or
+    /// defeat it. A retry after the relay map's auth token for `relay` was replaced, so that its
+    /// last dial presented another one, always ends the backoff. Nothing happens if the endpoint has no connection to `relay` in progress, or
     /// it is dialing or connected.
     ///
     /// If the endpoint is closed, this method ignores the request.
@@ -2037,6 +2038,10 @@ impl RelayStatus {
     ///
     /// The returned string is the reason reported by the relay server. It is
     /// meant to be human-readable, don't attempt to match on it.
+    ///
+    /// A relay that refuses the upgrade request itself, with the relay server's
+    /// `AccessControl::on_upgrade`, reports `401 Unauthorized`. Replacing the relay's token in the relay map and calling
+    /// [`Endpoint::retry_relay`] dials it again at once with the new token.
     ///
     /// Returns `None` when the relay is connected, when no connection attempt
     /// has failed yet, or when the last failure had another cause.

@@ -263,18 +263,24 @@ impl ClientRequest {
     /// If an `Authorization` header value is not valid UTF-8 the function returns
     /// `None` immediately, without checking later headers or the URL query.
     pub fn auth_token(&self) -> Option<String> {
-        for value in self.request.headers.get_all(AUTHORIZATION) {
-            let value = value.to_str().ok()?;
-            if let Some((scheme, token)) = value.split_once(' ')
-                && scheme.eq_ignore_ascii_case("Bearer")
-            {
-                return Some(token.to_string());
-            }
-        }
-        self.query_pairs()
-            .find(|(name, _)| name == AUTH_TOKEN_URL_QUERY_PARAM)
-            .map(|(_, value)| value.into_owned())
+        bearer_token(&self.request.headers, &self.request.uri)
     }
+}
+
+/// The authorization token a relay request presents, as [`ClientRequest::auth_token`] describes:
+/// the one reading for both the upgrade gate and the access check after the handshake.
+pub(crate) fn bearer_token(headers: &http::HeaderMap, uri: &http::Uri) -> Option<String> {
+    for value in headers.get_all(AUTHORIZATION) {
+        let value = value.to_str().ok()?;
+        if let Some((scheme, token)) = value.split_once(' ')
+            && scheme.eq_ignore_ascii_case("Bearer")
+        {
+            return Some(token.to_string());
+        }
+    }
+    url::form_urlencoded::parse(uri.query().unwrap_or("").as_bytes())
+        .find(|(name, _)| name == AUTH_TOKEN_URL_QUERY_PARAM)
+        .map(|(_, value)| value.into_owned())
 }
 
 /// Controls which endpoints may use the relay and observes their lifecycle.

@@ -11,7 +11,10 @@ use std::{collections::HashMap, convert::Infallible, net::SocketAddr, sync::Arc,
 use bytes::Bytes;
 use derive_more::Debug;
 use http::{
-    header::{CONNECTION, SEC_WEBSOCKET_KEY, SEC_WEBSOCKET_PROTOCOL, SEC_WEBSOCKET_VERSION},
+    header::{
+        CONNECTION, SEC_WEBSOCKET_KEY, SEC_WEBSOCKET_PROTOCOL, SEC_WEBSOCKET_VERSION,
+        WWW_AUTHENTICATE,
+    },
     response::Builder as ResponseBuilder,
 };
 use hyper::{
@@ -33,7 +36,7 @@ use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
 use tracing::{Instrument, debug, error, info, info_span, trace, warn};
 
 use super::{
-    AllowAll, ClientRequest, DynAccessControl, SpawnError, clients::Clients,
+    Access, AllowAll, ClientRequest, DynAccessControl, SpawnError, bearer_token, clients::Clients,
     streams::InvalidBucketConfig,
 };
 use crate::{
@@ -541,6 +544,8 @@ struct Inner {
 
 #[stack_error(derive, add_meta)]
 enum RelayUpgradeReqError {
+    #[error("unauthorized")]
+    Unauthorized { reason: Option<String> },
     #[error("missing header: {header}")]
     MissingHeader { header: http::HeaderName },
     #[error("invalid header value for {header}: {details}")]
@@ -582,6 +587,12 @@ impl RelayServiceWithNotify {
             req.headers()
                 .get(&header)
                 .ok_or_else(|| e!(RelayUpgradeReqError::MissingHeader { header }))
+        }
+
+        // The upgrade gate goes first: a refused request learns nothing of the relay protocol.
+        let bearer = bearer_token(req.headers(), req.uri());
+        if let Access::Deny { reason } = self.service.0.access.on_upgrade(bearer.as_deref()) {
+            return Err(e!(RelayUpgradeReqError::Unauthorized { reason }));
         }
 
         let upgrade_header = expect_header(&req, UPGRADE)?;
@@ -784,6 +795,11 @@ impl Service<Request<Incoming>> for RelayServiceWithNotify {
         {
             let response = match self.handle_relay_ws_upgrade(req) {
                 Ok(response) => Ok(response),
+                Err(RelayUpgradeReqError::Unauthorized { reason, .. }) => self
+                    .build_response()
+                    .status(StatusCode::UNAUTHORIZED)
+                    .header(WWW_AUTHENTICATE, "Bearer")
+                    .body(body_full(reason.unwrap_or_default())),
                 // It's convention to send back the version(s) we *do* support
                 Err(e @ RelayUpgradeReqError::UnsupportedWebsocketVersion { .. }) => self
                     .build_response()
