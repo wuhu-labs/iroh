@@ -78,6 +78,11 @@ pub enum ConnectError {
     Dial { source: DialError },
     #[error("Unexpected status during upgrade: {code}")]
     UnexpectedUpgradeStatus { code: hyper::StatusCode },
+    /// The relay answered the upgrade with `401 Unauthorized`: its upgrade gate refused the
+    /// auth token the request presented, or that it presented none. See
+    /// `AccessControl::on_upgrade` in the relay server.
+    #[error("The relay refused the upgrade: 401 Unauthorized")]
+    Unauthorized,
     #[error("Failed to upgrade response")]
     Upgrade {
         #[error(std_err)]

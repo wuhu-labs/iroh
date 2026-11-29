@@ -293,6 +293,23 @@ pub trait AccessControl: std::fmt::Debug + Send + Sync + 'static {
     /// Can be implemented as `async fn on_connect(&self, request: &ClientRequest) -> Access`.
     fn on_connect(&self, request: &ClientRequest) -> impl Future<Output = Access> + Send;
 
+    /// Decides whether a relay WebSocket upgrade request is answered at all.
+    ///
+    /// Called once per request to the relay endpoint, before the server looks at its
+    /// WebSocket headers and before any relay handshake, so the endpoint id is not known yet.
+    /// `bearer` is the token the request presents, read as [`ClientRequest::auth_token`] reads
+    /// it. [`Access::Deny`] answers the request with `401 Unauthorized` and
+    /// `WWW-Authenticate: Bearer` instead of `101 Switching Protocols`, which a client reports
+    /// as [`ConnectError::Unauthorized`](crate::client::ConnectError::Unauthorized); the
+    /// denial's reason is the response body. The default admits every request.
+    ///
+    /// Note that this is a sync method being called in an async context. Make sure that your
+    /// implementation does not block the runtime.
+    fn on_upgrade(&self, bearer: Option<&str>) -> Access {
+        let _ = bearer;
+        Access::Allow
+    }
+
     /// Notifies that a connection has ended.
     ///
     /// Called once for every connection that [`Self::on_connect`] admitted,
@@ -317,6 +334,9 @@ pub trait DynAccessControl: std::fmt::Debug + Send + Sync + 'static {
         request: &'a ClientRequest,
     ) -> Pin<Box<dyn Future<Output = Access> + Send + 'a>>;
 
+    /// See [`AccessControl::on_upgrade`].
+    fn on_upgrade(&self, bearer: Option<&str>) -> Access;
+
     /// See [`AccessControl::on_disconnect`].
     fn on_disconnect(&self, endpoint_id: EndpointId, connection_id: ConnectionId);
 }
@@ -327,6 +347,10 @@ impl<T: AccessControl> DynAccessControl for T {
         request: &'a ClientRequest,
     ) -> Pin<Box<dyn Future<Output = Access> + Send + 'a>> {
         Box::pin(<Self as AccessControl>::on_connect(self, request))
+    }
+
+    fn on_upgrade(&self, bearer: Option<&str>) -> Access {
+        <Self as AccessControl>::on_upgrade(self, bearer)
     }
 
     fn on_disconnect(&self, endpoint_id: EndpointId, connection_id: ConnectionId) {
@@ -1637,6 +1661,147 @@ mod tests {
             .connect()
             .await?;
 
+        Ok(())
+    }
+
+    /// An [`AccessControl`] whose upgrade gate admits only `token`, recording the bearer token
+    /// of every upgrade request it is asked about.
+    #[derive(Debug)]
+    struct UpgradeGate {
+        token: &'static str,
+        seen: std::sync::Mutex<Vec<Option<String>>>,
+    }
+
+    impl UpgradeGate {
+        fn new(token: &'static str) -> Arc<Self> {
+            Arc::new(Self {
+                token,
+                seen: Default::default(),
+            })
+        }
+
+        /// The bearer tokens of the upgrade requests so far, in order.
+        fn seen(&self) -> Vec<Option<String>> {
+            self.seen.lock().expect("poisoned").clone()
+        }
+    }
+
+    fn bearers<const N: usize>(tokens: [Option<&str>; N]) -> Vec<Option<String>> {
+        tokens.map(|token| token.map(ToOwned::to_owned)).to_vec()
+    }
+
+    impl AccessControl for UpgradeGate {
+        async fn on_connect(&self, _request: &ClientRequest) -> Access {
+            Access::Allow
+        }
+
+        fn on_upgrade(&self, bearer: Option<&str>) -> Access {
+            self.seen
+                .lock()
+                .expect("poisoned")
+                .push(bearer.map(ToOwned::to_owned));
+            if bearer == Some(self.token) {
+                Access::Allow
+            } else {
+                Access::Deny {
+                    reason: Some("no entry".to_string()),
+                }
+            }
+        }
+    }
+
+    async fn spawn_gated_relay(gate: Arc<UpgradeGate>) -> std::result::Result<Server, SpawnError> {
+        let mut relay = RelayConfig::new((Ipv4Addr::LOCALHOST, 0));
+        relay.key_cache_capacity = Some(1024);
+        relay.access = gate;
+        Server::spawn(ServerConfig {
+            relay: Some(relay),
+            quic: None,
+            metrics_addr: None,
+        })
+        .await
+    }
+
+    /// The upgrade gate sees the bearer token each client presents, or that it presents none. A
+    /// refused upgrade fails the client's connect with [`ConnectError::Unauthorized`] instead of
+    /// a handshake error; an admitted one connects.
+    #[tokio::test]
+    #[traced_test]
+    async fn test_relay_upgrade_gate_refusal_is_unauthorized() -> Result<()> {
+        let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(0u64);
+        let client_config = CaTlsConfig::default()
+            .client_config(default_provider())
+            .unwrap();
+        let gate = UpgradeGate::new("good");
+        let server = spawn_gated_relay(gate.clone()).await?;
+        let relay_url: RelayUrl = format!("http://{}", server.http_addr().unwrap()).parse()?;
+
+        for token in [None, Some("bad")] {
+            let mut builder = ClientBuilder::new(
+                relay_url.clone(),
+                SecretKey::from_bytes(&rng.random()),
+                dns_resolver(),
+            )
+            .tls_client_config(client_config.clone());
+            if let Some(token) = token {
+                builder = builder.auth_token(token);
+            }
+            let result = builder.connect().await;
+            assert!(
+                matches!(result, Err(ConnectError::Unauthorized { .. })),
+                "token {token:?}: {:?}",
+                result.as_ref().err().map(|e| e.to_string())
+            );
+        }
+        let _client = ClientBuilder::new(
+            relay_url,
+            SecretKey::from_bytes(&rng.random()),
+            dns_resolver(),
+        )
+        .tls_client_config(client_config)
+        .auth_token("good")
+        .connect()
+        .await?;
+        assert_eq!(gate.seen(), bearers([None, Some("bad"), Some("good")]));
+        Ok(())
+    }
+
+    /// A refused upgrade is a plain `401` with `WWW-Authenticate: Bearer` and the denial's reason
+    /// as its body, decided before the request's WebSocket headers are looked at. The gate reads
+    /// the token from an `Authorization: Bearer` header and otherwise from the `token` query
+    /// parameter, as [`ClientRequest::auth_token`] does.
+    #[tokio::test]
+    #[traced_test]
+    async fn test_relay_upgrade_gate_answers_plain_http_with_401() -> Result<()> {
+        let gate = UpgradeGate::new("good");
+        let server = spawn_gated_relay(gate.clone()).await?;
+        let url = format!("http://{}/relay", server.http_addr().unwrap());
+        let client = reqwest::Client::builder()
+            .use_preconfigured_tls(ring_config())
+            .build()
+            .unwrap();
+
+        let refused = client.get(&url).bearer_auth("bad").send().await.anyerr()?;
+        assert_eq!(refused.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            refused
+                .headers()
+                .get(http::header::WWW_AUTHENTICATE)
+                .and_then(|value| value.to_str().ok()),
+            Some("Bearer")
+        );
+        assert_eq!(refused.text().await.anyerr()?, "no entry");
+
+        // Admitted, the request is judged as a WebSocket upgrade, which it is not.
+        let admitted = client
+            .get(format!("{url}?token=good"))
+            .header(http::header::AUTHORIZATION, "Basic Zm9vOmJhcg==")
+            .send()
+            .await
+            .anyerr()?;
+        assert_eq!(admitted.status(), StatusCode::BAD_REQUEST);
+
+        assert_eq!(gate.seen(), bearers([Some("bad"), Some("good")]));
         Ok(())
     }
 

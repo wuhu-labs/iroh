@@ -4343,6 +4343,76 @@ mod tests {
         Ok(())
     }
 
+    /// A relay whose upgrade gate refuses the endpoint's token answers `401`, which the status
+    /// reports as an authentication denial; once the relay map holds a token the gate admits, a
+    /// retry gets the endpoint online without waiting out the backoff of its failed dials.
+    #[tokio::test]
+    #[traced_test]
+    async fn test_endpoint_relay_upgrade_denied() -> Result {
+        const TOKEN: &str = "valid-token";
+
+        /// Admits an upgrade only if it carries the expected auth token.
+        #[derive(Debug)]
+        struct UpgradeGate(&'static str);
+
+        impl iroh_relay::server::AccessControl for UpgradeGate {
+            async fn on_connect(&self, _request: &iroh_relay::server::ClientRequest) -> Access {
+                Access::Allow
+            }
+
+            fn on_upgrade(&self, bearer: Option<&str>) -> Access {
+                if bearer == Some(self.0) {
+                    Access::Allow
+                } else {
+                    Access::Deny { reason: None }
+                }
+            }
+        }
+
+        let (_relay_map, relay_url, _guard) =
+            run_relay_server_with_access(false, Arc::new(UpgradeGate(TOKEN))).await?;
+        let map: RelayMap = RelayConfig::new(relay_url.clone(), None)
+            .with_auth_token("wrong-token")
+            .into();
+        let ep = Endpoint::builder(presets::Minimal)
+            .relay_mode(RelayMode::Custom(map.clone()))
+            .ca_tls_config(CaTlsConfig::insecure_skip_verify())
+            .bind()
+            .await?;
+        let mut stream = ep.home_relay_status().stream();
+        let (auth_err, auth_denied_reason) = tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(status) = stream.next().await {
+                if let Some(relay) = status.iter().find(|s| s.last_error().is_some()) {
+                    let err = relay.last_error().expect("checked above");
+                    return (
+                        format!("{err:#}"),
+                        relay.auth_denied_reason().map(ToOwned::to_owned),
+                    );
+                }
+            }
+            panic!("home relay stream ended");
+        })
+        .await
+        .std_context("waiting for the upgrade's denial")?;
+        assert_eq!(
+            auth_denied_reason.as_deref(),
+            Some("401 Unauthorized"),
+            "auth_denied_reason did not recognise a refused upgrade (error was: {auth_err})"
+        );
+
+        // Let the dials fail long enough for the backoff to outgrow the wait below.
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        map.insert(
+            relay_url.clone(),
+            Arc::new(RelayConfig::new(relay_url.clone(), None).with_auth_token(TOKEN)),
+        );
+        ep.retry_relay(&relay_url).await;
+        tokio::time::timeout(Duration::from_millis(1500), ep.online())
+            .await
+            .std_context("the retry with the admitted token did not get the endpoint online")?;
+        Ok(())
+    }
+
     /// A TCP forwarder to `target` that can go silent on the flows it holds: their bytes are
     /// dropped both ways, with no FIN or RST, while new flows still pass.
     struct SilencingProxy {

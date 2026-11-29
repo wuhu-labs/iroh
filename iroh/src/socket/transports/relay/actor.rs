@@ -3258,6 +3258,90 @@ mod tests {
         );
     }
 
+    /// An actor for a relay whose map holds `token`, whose last dial presented `presented`, and
+    /// whose one retry of the failure episode is spent.
+    fn actor_after_a_dial_that_presented(
+        presented: Option<&str>,
+        token: &str,
+    ) -> (ActiveRelayActor, ActorChannels) {
+        let url: RelayUrl = "https://relay.invalid".parse().unwrap();
+        let map = RelayMap::empty();
+        map.insert(
+            url.clone(),
+            Arc::new(RelayConfig::new(url.clone(), None).with_auth_token(token)),
+        );
+        let (mut actor, channels) = test_actor(url, map);
+        actor.dial_token = presented.map(ToOwned::to_owned);
+        assert!(
+            actor.dial_checks.retry(),
+            "a fresh actor's retry is unspent"
+        );
+        (actor, channels)
+    }
+
+    /// A backoff after a dial that presented other credentials than the relay map holds now ends
+    /// at once: the token was replaced during the dial, say after the relay denied the old one,
+    /// and nothing else would tell the actor while it waits.
+    #[tokio::test]
+    #[traced_test]
+    async fn a_backoff_after_a_dial_that_presented_a_replaced_token_ends_at_once() {
+        tokio::time::pause();
+        let (mut actor, _channels) = actor_after_a_dial_that_presented(Some("first"), "second");
+        let started = tokio::time::Instant::now();
+        let keep = actor.sleep_backoff(Duration::from_secs(10)).await;
+        assert!(
+            keep && started.elapsed() < Duration::from_secs(1),
+            "the backoff ended after {:?}",
+            started.elapsed()
+        );
+
+        // The same token as the dial presented leaves the backoff to run.
+        let (mut actor, _channels) = actor_after_a_dial_that_presented(Some("same"), "same");
+        let started = tokio::time::Instant::now();
+        let keep = actor.sleep_backoff(Duration::from_secs(5)).await;
+        assert!(
+            keep && started.elapsed() >= Duration::from_secs(5),
+            "a backoff with an unchanged token ended after {:?}",
+            started.elapsed()
+        );
+    }
+
+    /// A retry ends a backoff after a dial that presented other credentials than the relay map
+    /// holds now, even with the failure episode's one retry spent: a token replaced during the
+    /// backoff is how a relay that denied the old one gets the new one at once.
+    #[tokio::test]
+    #[traced_test]
+    async fn a_retry_ends_a_backoff_once_the_map_holds_a_new_token_even_with_the_retry_spent() {
+        tokio::time::pause();
+        let url: RelayUrl = "https://relay.invalid".parse().unwrap();
+        let map = map_of(&url);
+        let (mut actor, channels) = test_actor(url.clone(), map.clone());
+        assert!(
+            actor.dial_checks.retry(),
+            "a fresh actor's retry is unspent"
+        );
+        actor.dial_token = None;
+        let replace_and_retry = || async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            map.insert(
+                url.clone(),
+                Arc::new(RelayConfig::new(url.clone(), None).with_auth_token("new")),
+            );
+            channels.inbox.send(ActiveRelayMessage::Retry).await.ok();
+        };
+
+        let started = tokio::time::Instant::now();
+        let (keep, ()) = tokio::join!(
+            actor.sleep_backoff(Duration::from_secs(10)),
+            replace_and_retry()
+        );
+        assert!(
+            keep && started.elapsed() < Duration::from_secs(1),
+            "the retry after the token was replaced ended the backoff after {:?}",
+            started.elapsed()
+        );
+    }
+
     /// Once a check ended a backoff, later checks on the same interfaces leave the next backoff
     /// to run, whatever failed in between, until a connection is established: a relay that keeps
     /// failing is not retried at the pace of the checks.
